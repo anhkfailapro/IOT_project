@@ -36,3 +36,6 @@ desktop.ini
 # --- Logs and tool settings ---
 *.log
 .claude/settings.local.json
+
+# --- Local test scripts (may hold access tokens) ---
+scripts/
