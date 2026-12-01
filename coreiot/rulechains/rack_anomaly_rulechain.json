@@ -1,0 +1,71 @@
+{
+  "ruleChain": {
+    "name": "Rack Microclimate Anomaly & Cooling Control (T12)",
+    "debugMode": true,
+    "configuration": null
+  },
+  "metadata": {
+    "firstNodeIndex": 0,
+    "nodes": [
+      {
+        "type": "org.thingsboard.rule.engine.enrichment.TbOriginatorAttributesNode",
+        "name": "Fetch Shared Thresholds",
+        "debugMode": true,
+        "configuration": {
+          "clientAttributeNames": [],
+          "sharedAttributeNames": [
+            "temp_high",
+            "hum_high"
+          ],
+          "serverAttributeNames": [],
+          "latestTsKeyNames": [],
+          "tellFailureIfAbsent": false
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.filter.TbJsFilterNode",
+        "name": "Check Threshold Exceeded",
+        "debugMode": true,
+        "configuration": {
+          "jsScript": "var t = parseFloat(msg.temperature);\nvar h = parseFloat(msg.humidity);\nvar tHigh = (metadata.shared_temp_high !== undefined) ? parseFloat(metadata.shared_temp_high) : 35.0;\nvar hHigh = (metadata.shared_hum_high !== undefined) ? parseFloat(metadata.shared_hum_high) : 75.0;\nreturn (!isNaN(t) && t >= tHigh) || (!isNaN(h) && h >= hHigh);"
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.transform.TbTransformMsgNode",
+        "name": "Build Anomaly Payload",
+        "debugMode": true,
+        "configuration": {
+          "jsScript": "msg.anomaly = true;\nmsg.method = 'setRelay';\nmsg.params = { state: true };\nreturn {msg: msg, metadata: metadata, msgType: msgType};"
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.action.TbCreateAlarmNode",
+        "name": "Create Rack Anomaly Alarm (T13)",
+        "debugMode": true,
+        "configuration": {
+          "alarmType": "RACK_MICROCLIMATE_ANOMALY",
+          "severity": "CRITICAL",
+          "propagate": false,
+          "useMessageAlarmData": false
+        }
+      }
+    ],
+    "connections": [
+      {
+        "fromIndex": 0,
+        "toIndex": 1,
+        "type": "Success"
+      },
+      {
+        "fromIndex": 1,
+        "toIndex": 2,
+        "type": "True"
+      },
+      {
+        "fromIndex": 2,
+        "toIndex": 3,
+        "type": "Success"
+      }
+    ]
+  }
+}
