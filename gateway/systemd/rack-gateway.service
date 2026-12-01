@@ -1,0 +1,16 @@
+# Copy to /etc/systemd/system/rack-gateway.service on the Pi.
+# Assumes the repo is at /home/pi/iot and the venv is gateway/.venv.
+[Unit]
+Description=Rack IoT gateway (T08)
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/iot/gateway
+ExecStart=/home/pi/iot/gateway/.venv/bin/python -m rack_gateway
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

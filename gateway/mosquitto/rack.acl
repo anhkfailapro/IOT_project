@@ -1,0 +1,14 @@
+# Copy to /etc/mosquitto/rack.acl on the Pi.
+# Gateway: reads data from all devices, sends commands to all devices.
+user gateway
+topic read rack/+/telemetry
+topic read rack/+/status
+topic read rack/+/cmd/ack
+topic write rack/+/cmd
+
+# ESP32 #1 also publishes for ESP32 #2 (rack01-act), see data_contract.md §3.
+user rack01-main
+topic write rack/rack01-main/#
+topic write rack/rack01-act/#
+topic read rack/rack01-main/cmd
+topic read rack/rack01-act/cmd
