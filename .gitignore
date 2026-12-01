@@ -1,6 +1,38 @@
+# --- Build output ---
 .pio/
+build/
+*.elf
+*.map
+
+# --- Python ---
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# --- Secrets (never commit) ---
+secrets.h
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+mosquitto/passwd
+
+# --- Host / IDE specific ---
 .vscode/.browse.c_cpp.db*
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
-secrets.h
+.idea/
+*.code-workspace
+
+# --- OS files ---
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# --- Logs and tool settings ---
+*.log
+.claude/settings.local.json
