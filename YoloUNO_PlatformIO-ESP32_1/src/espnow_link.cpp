@@ -3,6 +3,7 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <esp_idf_version.h>
 #include <string.h>
 
 static uint8_t s_act_mac[6] = ACT_NODE_MAC;
@@ -35,26 +36,42 @@ static bool ensureActPeer() {
     }
     esp_now_peer_info_t peer_info = {};
     memcpy(peer_info.peer_addr, s_act_mac, 6);
-    peer_info.channel = s_channel;
+    // 0 = use the current channel, which follows the router after WiFi connects.
+    peer_info.channel = 0;
+    peer_info.ifidx = WIFI_IF_STA;
     peer_info.encrypt = false;
     return (esp_now_add_peer(&peer_info) == ESP_OK);
 }
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
+static void onDataSent(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {
+    (void)tx_info;
+#else
 static void onDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
     (void)mac_addr;
+#endif
     s_tx_success = (status == ESP_NOW_SEND_SUCCESS);
     s_tx_done = true;
 }
 
+#if ESP_IDF_VERSION_MAJOR >= 5
+static void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int data_len) {
+    (void)info;
+#else
 static void onDataRecv(const uint8_t *mac_addr, const uint8_t *data, int data_len) {
     (void)mac_addr;
+#endif
     if (!data || data_len != (int)sizeof(espnow_msg_t)) {
         return;
     }
     espnow_msg_t msg;
     memcpy(&msg, data, sizeof(espnow_msg_t));
 
-    if (msg.msg_type == 2) {
+    if (msg.magic != RACK_ESPNOW_MAGIC || msg.version != RACK_ESPNOW_VERSION) {
+        return;
+    }
+
+    if (msg.msg_type == MSG_RELAY_ACK) {
         s_ack_seq = msg.seq;
         s_ack_relay_state = (msg.relay_state != 0) ? 1 : 0;
         s_ack_received = true;
@@ -95,9 +112,12 @@ espnow_cmd_result_t mainEspnowSendRelayCmd(uint8_t target_state, uint8_t max_ret
     }
 
     espnow_msg_t cmd;
-    cmd.msg_type = 1;
-    cmd.seq = seq;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.magic = RACK_ESPNOW_MAGIC;
+    cmd.version = RACK_ESPNOW_VERSION;
+    cmd.msg_type = MSG_RELAY_CMD;
     cmd.relay_state = desired;
+    cmd.seq = seq;
 
     for (uint8_t attempt = 0; attempt < attempts; ++attempt) {
         s_tx_done = false;

@@ -1,4 +1,5 @@
 ﻿// TODO [Guessing]: Member A implementation - no secrets in this file
+#include "secrets.h"
 #include "local_webserver.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
