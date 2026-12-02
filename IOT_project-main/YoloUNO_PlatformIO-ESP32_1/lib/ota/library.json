@@ -1,0 +1,11 @@
+{
+  "name": "ota",
+  "version": "0.1.0",
+  "description": "T14 OTA for ESP32 #1 over the CoreIOT device MQTT API (Member B)",
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "dependencies": {
+    "knolleary/PubSubClient": "^2.8",
+    "bblanchon/ArduinoJson": "^7.0"
+  }
+}
