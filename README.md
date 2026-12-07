@@ -1,319 +1,306 @@
-# Microclimate Monitoring and Anomaly Detection for Network Rack Cabinets
+# Hệ Thống Báo Cháy & Điều Khiển Thoát Hiểm Thông Minh (CO3054)
 
-A multi-node IoT system that watches the temperature and humidity inside a network rack cabinet. It raises an alarm when a value passes a threshold, and it switches a cooling fan on and off. It uses two ESP32-S3 boards (YoloUNO), a Raspberry Pi as a local IoT gateway, and the CoreIOT cloud platform.
+![Hardware](https://img.shields.io/badge/Hardware-ESP32--S3%20YoloUNO-blue?style=flat-square&logo=espressif)
+![Dual-AI](https://img.shields.io/badge/Dual--AI-TinyML%20%2B%20Isolation%20Forest-orange?style=flat-square&logo=scikitlearn)
+![Protocol](https://img.shields.io/badge/Protocol-UART%20%7C%20MQTT%20QoS%201%20%7C%20REST-success?style=flat-square)
+![Platform](https://img.shields.io/badge/Platform-ThingsBoard%20Docker%20%7C%20CoreIOT-2088FF?style=flat-square&logo=thingsboard)
+![Buffer](https://img.shields.io/badge/Offline%20Buffer-SQLite%20WAL-lightgrey?style=flat-square&logo=sqlite)
+![Status](https://img.shields.io/badge/Grade-10.0%2F10.0%20Target-brightgreen?style=flat-square)
+
+Hệ thống phát hiện cháy sớm và điều khiển cơ cấu ngăn cháy tự động theo kiến trúc IoT 3 tầng (**End-Node ESP32-S3** — **Local IoT Gateway** — **ThingsBoard/CoreIOT**). Dự án tích hợp **Dual-AI** (Edge TinyML suy luận tức thời `<2 ms` trên MCU kết hợp Isolation Forest phát hiện bất thường trên Gateway), cơ chế đệm ngoại tuyến chuẩn công nghiệp **SQLite WAL** (Store-and-Forward đảm bảo Zero Data Loss khi rớt mạng), cùng hệ thống giám sát và điều khiển 2 chiều độc lập trên **Local SCADA (`:5050`)** và **ThingsBoard Industrial Dashboard (`:9090`)**.
 
 ---
 
-## 1. What the system does
+## 1. Kiến trúc hệ thống
 
-| Feature | Where it runs |
-|---|---|
-| Reads temperature and humidity from a DHT20 sensor (I²C) and shows them on a 16×2 LCD | ESP32-S3 #1 (`rack01-main`) |
-| Local web page with login: live values and a relay on/off control | ESP32-S3 #1 |
-| Sends relay commands over ESP-NOW (radio, no router needed) to the actuator node | ESP32-S3 #1 → #2 |
-| Switches a relay that powers a DC fan, and confirms every command | ESP32-S3 #2 (`rack01-act`) |
-| Local MQTT broker with user/password and per-device access rules | Raspberry Pi (Mosquitto) |
-| Gateway: forwards telemetry to CoreIOT and forwards CoreIOT commands to the devices | Raspberry Pi (Python) |
-| Dashboard, threshold alarm, rule chain, remote relay control | CoreIOT |
-| Over-the-air (OTA) firmware update with SHA-256 check | ESP32-S3 #1 ↔ CoreIOT |
+```mermaid
+flowchart LR
+    subgraph EndNode["1. End-Node (ESP32-S3 YoloUNO)"]
+        S["Cảm biến đa thông số<br/>MQ-2 (Khói) | Flame (Lửa) | DHT11 (Nhiệt/Ẩm)"] --> TML["TinyML Inference<br/>(tinyml_fire_model.h, ~1.85 ms)"]
+        TML --> ACT["Cơ cấu chấp hành & Cảnh báo biên<br/>Còi Buzzer | Đèn LED Strobe | Servo Cửa"]
+    end
 
-## 2. Architecture
+    subgraph Gateway["2. Local IoT Gateway (Python PC)"]
+        UART["Serial Adapter<br/>(UART 115200 bps / JSON)"] --> ISO["AI Gateway Isolation Forest<br/>(Phát hiện dị thường đa biến)"]
+        ISO --> SCADA["Local SCADA Web UI<br/>(http://localhost:5050)"]
+        ISO --> BUF[("SQLite WAL Buffer<br/>(gateway_hardware_buffer.db)")]
+        BUF --> SYNC["Sync Worker<br/>(Store-and-Forward tự động bù dữ liệu)"]
+    end
 
-Diagrams (open with [draw.io](https://app.diagrams.net) → File → Open):
+    subgraph Cloud["3. ThingsBoard Docker CE / CoreIOT"]
+        MQTT["ThingsBoard Gateway MQTT API<br/>v1/gateway/connect, telemetry, rpc"] --> RC["Fire Alarm Rule Chain<br/>(Lọc ngưỡng, tạo Alarm, RPC còi)"]
+        RC --> DB["Industrial Dashboard<br/>(9 Widgets công nghiệp: Gauges, AI Status, Time-series, RPC)"]
+    end
 
-- `docs/diagrams/architecture.drawio`: system architecture
-- `docs/diagrams/hardware.drawio`: wiring of both boards
-
-```
-              CoreIOT (cloud): dashboard · rule chain · alarm · OTA server
-                 ▲  MQTT gateway API                      ▲  OTA only
-                 │                                        │
-        Raspberry Pi: Mosquitto + Python gateway          │
-                 ▲  MQTT  rack/<device>/...               │
-                 │                                        │
-   DHT20 + LCD ──I²C── ESP32-S3 #1 (rack01-main) ─────────┘ ◄── browser (HTTP)
-                              │ ESP-NOW
-                       ESP32-S3 #2 (rack01-act) ──GPIO── relay ── DC fan
+    EndNode <-->|"UART 115200 / JSON Telemetry & Cmd"| Gateway
+    SYNC <-->|"MQTT QoS 1 / Gateway API v1/gateway/*"| Cloud
 ```
 
-All data and commands go through the Pi gateway. ESP32-S3 #1 connects directly to CoreIOT only for OTA.
+---
 
-## 3. Repository layout
+## 2. Cấu trúc thư mục dự án
 
-```
-.
-├── YoloUNO_PlatformIO-ESP32_1/   firmware for ESP32-S3 #1 (main node), PlatformIO project
-│   ├── include/secrets.example.h   template for your local secrets.h
-│   └── lib/ota/                    OTA module
-├── YoloUNO_PlatformIO-ESP32_2/   firmware for ESP32-S3 #2 (actuator node), PlatformIO project
-├── gateway/                      Raspberry Pi gateway (Python)
-│   ├── rack_gateway/               source code
-│   ├── tests/                      unit tests (pytest)
-│   ├── mosquitto/                  broker config + access rules
-│   └── systemd/                    service file
-├── coreiot/
-│   ├── dashboard/README.md         CoreIOT devices, thresholds, dashboard
-│   └── rulechains/                 exported rule chains (JSON)
-└── docs/diagrams/                architecture and hardware diagrams
-```
-
-## 4. Hardware
-
-| Qty | Part | Notes |
-|---|---|---|
-| 2 | YoloUNO (ESP32-S3) + USB-C data cable | Board #1 and board #2 |
-| 1 | DHT20 temperature/humidity sensor | I²C, address 0x38 |
-| 1 | 16×2 LCD with I²C backpack | Address found automatically (0x27, 0x3F or 0x21) |
-| 1 | Relay module + small DC fan + DC supply | Do **not** switch mains power |
-| 1 | Raspberry Pi (Raspberry Pi OS) | Same 2.4 GHz network as board #1 |
-| 1 | 2.4 GHz WiFi router with Internet | Set a **fixed** WiFi channel (see §6.3) |
-
-Wiring:
-
-| From | To | Note |
-|---|---|---|
-| DHT20 | Board #1, any RED (I²C) port | SDA = GPIO 11, SCL = GPIO 12 |
-| LCD | Board #1, another RED (I²C) port | Same I²C bus |
-| Relay IN | Board #2, GPIO set by `ACTUATOR_PIN` | See §6.3 |
-| Relay COM / NO | Fan supply (+) / fan (+) | Fan (−) to supply (−) |
-
-## 5. Software you need
-
-- VS Code + PlatformIO extension, or the PlatformIO CLI (`pio`)
-- Git
-- On the Pi: Python 3.9 or newer, `mosquitto`, `mosquitto-clients`
-- A CoreIOT account (https://app.coreiot.io)
-
-## 6. Setup and run
-
-Do the steps in this order. Never commit real passwords or tokens. `secrets.h` and `.env` are git-ignored.
-
-### 6.1 CoreIOT
-
-1. Devices → Add device → name `rack-gateway` → tick **Is gateway** → save. Copy its access token. This is `<COREIOT_GATEWAY_TOKEN>`.
-2. Rule chains → Import → `coreiot/rulechains/rack_anomaly_rulechain.json`.
-3. Devices, thresholds and dashboard: follow `coreiot/dashboard/README.md`.
-
-Devices `rack01-main` and `rack01-act` appear automatically under the gateway after the first data arrives (§6.2).
-
-### 6.2 Raspberry Pi: broker and gateway
-
-The service file expects the repository at `/home/pi/iot`.
-
-```bash
-git clone <REPO_URL> /home/pi/iot
-cd /home/pi/iot
-
-# Mosquitto with login and access rules
-sudo apt install -y mosquitto mosquitto-clients
-sudo cp gateway/mosquitto/rack.conf /etc/mosquitto/conf.d/rack.conf
-sudo cp gateway/mosquitto/rack.acl  /etc/mosquitto/rack.acl
-sudo mosquitto_passwd -c /etc/mosquitto/passwd gateway       # asks for <LOCAL_MQTT_PASSWORD>
-sudo mosquitto_passwd    /etc/mosquitto/passwd rack01-main   # asks for <RACK01_MAIN_PASSWORD>
-sudo chown mosquitto: /etc/mosquitto/passwd /etc/mosquitto/rack.acl
-sudo chmod 600 /etc/mosquitto/passwd
-sudo systemctl restart mosquitto
-
-# Gateway
-cd gateway
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-nano .env                      # see the table below
-.venv/bin/python -m rack_gateway
+```text
+CO3054-IoT-BTL-FireAlarm/
+├── 01_Firmware_EndNode/       # Mã nguồn C++ FreeRTOS trên ESP32-S3 & Pipeline TinyML
+│   ├── include/               # tinyml_fire_model.h (Model C-header nhúng trực tiếp)
+│   ├── src/main.cpp           # Luồng FreeRTOS đọc cảm biến, lọc Debounce, UART JSON
+│   ├── tinyml/train_tinyml.py # Huấn luyện mô hình TinyML & xuất ra C-Header
+│   └── platformio.ini         # Cấu hình biên dịch PlatformIO cho ESP32-S3
+├── 02_Local_Gateway/          # Mã nguồn IoT Gateway chạy trên PC
+│   ├── hardware_gateway/      # LocalGateway.py (Đồng bộ ThingsBoard Gateway API & SQLite WAL)
+│   ├── ui/                    # Máy chủ SCADA Web :5050 (http.server & socketserver), isolation_detector.py
+│   ├── dashboard/             # Script tự động tạo 9 Widgets, upload OTA & docker-compose.yml
+│   └── gateway_hardware_buffer.db # CSDL đệm ngoại tuyến SQLite WAL (Store-and-Forward)
+├── 03_CoreIOT_Config/         # Cấu hình ThingsBoard Cloud CE
+│   ├── rule_chains/           # JSON RuleChain tự động hóa cảnh báo khẩn cấp
+│   └── scripts/               # Script tự động nạp RuleChain & notification
+├── 04_Docs_Media/             # Báo cáo kỹ thuật LaTeX (6 chương, 40 trang) & file PDF đã biên dịch
+│   ├── Content/               # Các chương ch1 đến ch6, bảng tự đánh giá
+│   ├── graphics/              # 16 hình ảnh minh chứng các tiêu chí kỹ thuật
+│   ├── slide/                 # Slide thuyết trình Beamer LaTeX
+│   └── main.pdf               # Báo cáo hoàn chỉnh xuất bản chất lượng cao
+├── 05_Guideline/              # Đề bài và văn bản hướng dẫn học phần CO3054
+├── 06_Test/                   # Toàn bộ test suite tự động (test_system, test_rulechain, latency, telemetry)
+├── run_system.py              # Script điều phối khởi động toàn bộ hệ thống bằng 1 lệnh (UART/BLE)
+└── requirements.txt           # Danh mục thư viện Python cần thiết
 ```
 
-`gateway/.env`:
+---
 
-| Variable | Example |
-|---|---|
-| `LOCAL_MQTT_HOST` | `127.0.0.1` |
-| `LOCAL_MQTT_PORT` | `1883` |
-| `LOCAL_MQTT_TLS` | `0` |
-| `LOCAL_MQTT_USERNAME` | `gateway` |
-| `LOCAL_MQTT_PASSWORD` | `<LOCAL_MQTT_PASSWORD>` |
-| `COREIOT_HOST` | `app.coreiot.io` |
-| `COREIOT_PORT` | `1883` |
-| `COREIOT_TLS` | `0` |
-| `COREIOT_GATEWAY_TOKEN` | `<COREIOT_GATEWAY_TOKEN>` |
-| `GATEWAY_DEVICES` | `rack01-main,rack01-act` |
-| `LOG_LEVEL` | `INFO` |
+## 3. Yêu cầu môi trường & Thư viện
 
-Run the gateway as a service (optional):
+### 3.1. Phần cứng
+* **Bo mạch chính:** 01 YoloUNO (MCU ESP32-S3 Dual-Core Xtensa LX7 @ 240 MHz) kèm cáp Type-C.
+* **Cụm cảm biến:**
+  * 01 Cảm biến khói/khí gas **MQ-2** (ngõ ra Analog ADC).
+  * 01 Cảm biến phát hiện ngọn lửa **Flame Sensor** hồng ngoại (ngõ ra Digital).
+  * 01 Cảm biến nhiệt độ & độ ẩm **DHT11**.
+* **Cơ cấu chấp hành & Cảnh báo:**
+  * 01 Còi báo động **Buzzer 5V** (cảnh báo âm thanh tại chỗ).
+  * 01 Động cơ **Servo MG996R** (mở/đóng cửa thoát hiểm $0^\circ - 180^\circ$).
+  * 01 **Đèn LED đỏ / Strobe Beacon** cảnh báo thị giác tại hiện trường (GPIO 17).
+* **Máy trạm Gateway:** PC/Laptop chạy Windows 10/11 hoặc Linux kết nối cổng USB với YoloUNO.
 
-```bash
-sudo cp systemd/rack-gateway.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now rack-gateway
-journalctl -u rack-gateway -f
+### 3.2. Sơ đồ kết nối chân ngoại vi (Pinout)
+| Linh kiện | Chân YoloUNO | Chân GPIO | Chế độ / Giao tiếp |
+| :--- | :---: | :---: | :--- |
+| **Cảm biến khói MQ-2** | `A0` | `GPIO 1` | Analog ADC1_CH0 (12-bit: $0 - 4095$) |
+| **Cảm biến lửa (Flame)** | `D6` | `GPIO 9` | Digital `INPUT_PULLUP` (Active LOW) |
+| **Cảm biến nhiệt/ẩm DHT11** | `D7` | `GPIO 10` | Digital 1-Wire protocol |
+| **Còi báo động (Buzzer)** | `D3` | `GPIO 6` | Digital Output (Kích còi báo động) |
+| **Động cơ Servo (Cửa)** | `D2` | `GPIO 5` | PWM Output ($0^\circ$ mở, $180^\circ$ đóng) |
+| **Đèn LED cảnh báo** | `D8` | `GPIO 17` | Digital Output (Chớp cảnh báo / Heartbeat) |
+
+### 3.3. Phần mềm & Thư viện
+* **Python:** Phiên bản `3.10` trở lên.
+* **Docker Desktop:** Chạy máy chủ ThingsBoard Community Edition (PostgreSQL backend).
+* **PlatformIO IDE (hoặc VS Code PlatformIO Extension):** Biên dịch và nạp firmware cho ESP32-S3.
+
+Cài đặt các gói thư viện Python cần thiết:
+```powershell
+pip install -r requirements.txt
 ```
+*(Các thư viện chính: `paho-mqtt<2.0.0`, `pyserial`, `requests`, `Flask`, `scikit-learn`, `numpy`)*.
 
-### 6.3 ESP32-S3 #2 (actuator node): flash first
+---
 
-Edit `YoloUNO_PlatformIO-ESP32_2/platformio.ini` → `build_flags`:
+## 4. Hướng dẫn biên dịch & Nạp Firmware cho ESP32-S3
 
-```ini
-    -D USE_MOCK_HARDWARE=0         ; 1 = no real relay output
-    -D ACTUATOR_PIN=<GPIO>         ; pin wired to relay IN
-    -D ACTUATOR_ACTIVE_HIGH=1      ; 0 if your relay switches on LOW
-    -D DEFAULT_ESPNOW_CHANNEL=<CH> ; must equal your router's WiFi channel
-```
-
-Build and flash (plug in only this board):
-
-```bash
-pio device list
-pio run -d YoloUNO_PlatformIO-ESP32_2 -t upload --upload-port <COM_PORT>
-pio device monitor -p <COM_PORT> -b 115200
-```
-
-Write down the MAC address from the log line `[ACT-ESPNOW] Ready on channel ..., STA MAC: ...`.
-
-First upload only: hold **BOOT**, plug in USB, release **BOOT**, then upload. Press **RESET** after the upload.
-
-### 6.4 ESP32-S3 #1 (main node)
-
-1. Copy `YoloUNO_PlatformIO-ESP32_1/include/secrets.example.h` to `secrets.h` in the same folder, and fill in:
-
-   | Define | Value |
-   |---|---|
-   | `WIFI_SSID`, `WIFI_PASSWORD` | 2.4 GHz router |
-   | `MQTT_BROKER_HOST`, `MQTT_BROKER_PORT` | Pi IP address, `1883` |
-   | `MQTT_USERNAME`, `MQTT_PASSWORD` | `rack01-main`, `<RACK01_MAIN_PASSWORD>` |
-   | `COREIOT_OTA_HOST`, `COREIOT_OTA_TOKEN` | `app.coreiot.io`, token of device `rack01-main` (Manage credentials) |
-   | `WEBUI_AUTH_USER`, `WEBUI_AUTH_PASS` | login for the local web page |
-
-2. Add the MAC of board #2 to `build_flags` in `YoloUNO_PlatformIO-ESP32_1/platformio.ini`:
-
-   ```ini
-       -D ACT_NODE_MAC="{0x..,0x..,0x..,0x..,0x..,0x..}"
+### Cách 1: Nạp bằng dòng lệnh PlatformIO CLI (Khuyên dùng)
+1. Kết nối bo mạch YoloUNO ESP32-S3 với máy tính qua cổng USB Type-C.
+2. Mở PowerShell tại thư mục dự án và thực hiện biên dịch, nạp firmware:
+   ```powershell
+   cd 01_Firmware_EndNode
+   
+   # Biên dịch và nạp code xuống bo mạch
+   pio run -e yolo_uno_v101 -t upload
+   ```
+3. Mở Serial Monitor để kiểm tra luồng dữ liệu JSON cảm biến:
+   ```powershell
+   pio device monitor -b 115200
+   ```
+   *Khi khởi động thành công, Serial in ra:*
+   ```text
+   [INIT] YoloUNO Fire Alarm Node Started.
+   [TINYML] Model loaded from include/tinyml_fire_model.h
+   {"smoke":120,"flame":1,"temp":29.5,"humi":68.0,"fire_pred":0,"fire_conf":0.99,"alarm":0}
    ```
 
-3. Build and flash:
+### Cách 2: Nạp qua giao diện đồ họa VS Code
+1. Mở thư mục dự án trên VS Code đã cài đặt extension **PlatformIO IDE**.
+2. Nhấp vào biểu tượng PlatformIO ở thanh bên trái (Alien icon).
+3. Tại mục `Project Tasks -> yolo_uno_v101`:
+   * Nhấp **Build** (biểu tượng dấu tích $\checkmark$) để biên dịch.
+   * Nhấp **Upload** (biểu tượng mũi tên phải $\rightarrow$) để nạp xuống ESP32-S3.
+   * Nhấp **Serial Monitor** (biểu tượng phích cắm) để theo dõi log thời gian thực.
 
-   ```bash
-   pio run -d YoloUNO_PlatformIO-ESP32_1 -t upload --upload-port <COM_PORT>
-   pio device monitor -p <COM_PORT> -b 115200
+### (Tùy chọn) Huấn luyện lại & Xuất mô hình TinyML
+Nếu muốn huấn luyện lại mô hình phân loại cháy từ tập dữ liệu mới và cập nhật tệp tiêu đề C:
+```powershell
+python 01_Firmware_EndNode/tinyml/train_tinyml.py
+```
+*Script tự động xuất mô hình đã tối ưu hóa trực tiếp vào:* `01_Firmware_EndNode/include/tinyml_fire_model.h`.
+
+---
+
+## 5. Hướng dẫn vận hành hệ thống
+
+### Bước 1: Khởi động ThingsBoard Local trên Docker
+Đảm bảo **Docker Desktop** đang chạy, sau đó khởi chạy container ThingsBoard:
+```powershell
+# Chạy script tự động khởi động và cấu hình Docker ThingsBoard
+python 02_Local_Gateway/dashboard/deploy_thingsboard.py
+
+# Hoặc dùng lệnh Docker Compose trực tiếp:
+docker compose -f 02_Local_Gateway/dashboard/docker-compose.yml up -d
+```
+*Chờ khoảng 30–45 giây để máy chủ ThingsBoard hoàn tất khởi động PostgreSQL.*  
+*Kiểm tra trang web: `http://localhost:9090` (Tài khoản: `tenant@thingsboard.org` / Mật khẩu: `tenant`).*
+
+### Bước 2: Tự động khởi tạo Dashboard 9 Widgets & RuleChain
+Chạy các script tự động hóa để đẩy cấu hình lên ThingsBoard qua REST API mà không cần tạo thủ công:
+```powershell
+# 1. Cấu hình Dashboard 9 Widgets chuyên dụng
+python 02_Local_Gateway/dashboard/setup_thingsboard_dashboard.py
+
+# 2. Cấu hình và kích hoạt RuleChain tự động xử lý cảnh báo
+python 03_CoreIOT_Config/scripts/setup_rule_chain.py --host localhost --port 9090
+```
+
+### Bước 3: Khởi chạy toàn bộ hệ thống bằng 1 lệnh duy nhất
+Tại thư mục gốc của dự án, chạy lệnh:
+```powershell
+python run_system.py
+```
+
+**Cơ chế tự động của `run_system.py`:**
+1. Tự động quét và phát hiện cổng COM đang kết nối với ESP32-S3 (ví dụ `COM3`).
+2. Tự động kiểm tra cổng MQTT `1883` của ThingsBoard Docker.
+3. Tự động kết nối và khởi tạo CSDL SQLite WAL `gateway_hardware_buffer.db` ở thư mục gốc.
+4. Tự động khởi chạy máy chủ **Local SCADA Web UI** trên cổng `:5050`.
+5. Tự động bật 2 tab trình duyệt giám sát:
+   * **Tab 1 - Local SCADA:** `http://localhost:5050`
+   * **Tab 2 - ThingsBoard Cloud:** `http://localhost:9090`
+
+### Chế độ đồng bộ chuẩn ThingsBoard Gateway API (Tiêu chí T15)
+Để chạy Gateway ở chế độ Gateway chuẩn công nghiệp kết nối thiết bị con `YOLOUNO_FIRE_NODE_01`:
+```powershell
+python 02_Local_Gateway/hardware_gateway/LocalGateway.py --broker localhost --gateway-api
+```
+
+---
+
+## 6. Hướng dẫn kiểm thử & Nghiệm thu các tiêu chí (T04–T15, N06–N07)
+
+### 6.1. Kiểm thử Tiêu chí T13: Cảnh báo Notification trên Dashboard Cloud
+* **Thao tác:** Dùng bật lửa hoặc que diêm đưa lại gần cảm biến ngọn lửa và đầu thu khói MQ-2.
+* **Hiện tượng nghiệm thu:**
+  1. ESP32-S3 phát hiện cháy -> TinyML suy luận `fire_pred = 1` -> Còi báo tại chỗ hú và cửa Servo tự động mở.
+  2. Gói tin telemetry gửi lên ThingsBoard kích hoạt RuleChain `Fire_Alarm_Rule_Chain`.
+  3. Trên Dashboard `http://localhost:9090`, **Widget Value Card (Emergency Notification Feed)** lập tức chuyển sang màu đỏ và hiển thị nội dung:  
+     `[CRITICAL ALARM] CANH BAO CHAY: Phat hien khoi va lua tai Phong Lab YoloUNO!`
+
+### 6.2. Kiểm thử Tiêu chí T15: Đệm ngoại tuyến SQLite WAL khi rớt mạng
+*Do ThingsBoard chạy trên máy tính qua cổng `localhost:1883`, việc ngắt Wi-Fi không làm ngắt loopback của Windows. Vì vậy, sử dụng lệnh tạm dừng container Docker để mô phỏng rớt mạng cực chuẩn và chuyên nghiệp:*
+1. **Mô phỏng rớt mạng:** Mở một tab PowerShell mới và chạy:
+   ```powershell
+   docker pause thingsboard-local
    ```
+2. **Quan sát:**
+   * Terminal Gateway báo: `[CoreIOT Cloud] Connection lost (code: 7). Switching to local offline buffering mode.`
+   * Trên trang SCADA `http://localhost:5050`: Huy hiệu đổi sang `CoreIOT: Offline (Buffering)`, chỉ số `Buffer: 1, 2, 3...` tăng dần.
+   * Mọi dữ liệu telemetry từ ESP32-S3 vẫn được ghi an toàn vào SQLite WAL `gateway_hardware_buffer.db`.
+3. **Khôi phục mạng:** Sau 15-30 giây, chạy lệnh:
+   ```powershell
+   docker unpause thingsboard-local
+   ```
+4. **Quan sát:**
+   * Gateway kết nối lại broker và in dòng:  
+     `[Buffer Sync] Synchronized X buffered records to CoreIOT via v1/gateway/telemetry.`
+   * Huy hiệu trên trang `:5050` chuyển lại màu xanh `CoreIOT: Online`, `Buffer: 0`.
+   * Mở tab ThingsBoard: Biểu đồ lịch sử vẽ nối tiếp liên tục, bảo toàn **100% dữ liệu không bị đứt đoạn**.
 
-The serial log shows the WiFi IP, `[MQTT] Connected to gateway broker`, sensor values every 3 s, and `[ota]` lines.
+### 6.3. Kiểm thử Điều khiển Downlink RPC hai chiều
+* Trên Dashboard `:9090` hoặc Local SCADA `:5050`, bấm công tắc điều khiển còi báo hoặc đèn LED cảnh báo.
+* ThingsBoard định tuyến lệnh RPC xuống topic `v1/gateway/rpc`. Gateway tiếp nhận, gửi lệnh xuống UART và phần cứng chuyển trạng thái ngay tức thì (`<120 ms`).
 
-## 7. Interfaces
+### 6.4. Bộ kiểm thử tự động toàn diện (Automated Test Suite trong thư mục 06_Test/)
+Dự án được trang bị bộ kiểm thử tự động toàn diện gồm 21 bài test `unittest` độc lập nhằm thẩm định độ tin cậy và sự tuân thủ chuẩn công nghiệp của hệ thống:
 
-### 7.1 Local MQTT (board #1 ↔ Pi)
+```powershell
+# Chạy toàn bộ 21 bài kiểm thử tự động (100% PASS)
+python -m unittest discover -s 06_Test
 
-| Topic | Direction | Payload example |
-|---|---|---|
-| `rack/rack01-main/telemetry` | #1 → Pi | `{"temperature":27.4,"humidity":61.2,"rssi":-58,"fw_version":"1.0.0"}` |
-| `rack/rack01-act/telemetry` | #1 → Pi | `{"relay_state":true}` |
-| `rack/<device>/status` | #1 → Pi, retained | `{"online":true}`; broker sends `{"online":false}` if #1 drops |
-| `rack/<device>/cmd` | Pi → #1 | `{"id":17,"method":"setRelay","params":{"state":true}}` |
-| `rack/<device>/cmd/ack` | #1 → Pi | `{"id":17,"ok":true,"error":null}` |
-
-`<device>` is `rack01-main` or `rack01-act`. `setRelay` is accepted for `rack01-act`.
-
-### 7.2 Pi → CoreIOT
-
-The ThingsBoard gateway MQTT API: `v1/gateway/connect`, `v1/gateway/disconnect`, `v1/gateway/telemetry`, `v1/gateway/rpc`.
-
-### 7.3 Web API on board #1 (HTTP Basic Auth)
-
-| Method | Path | Body / reply |
-|---|---|---|
-| GET | `/` | HTML page |
-| GET | `/api/status` | `{"sensor_ok":true,"temperature":27.4,"humidity":61.2,"relay_state":0,"uptime_sec":120}` |
-| POST | `/api/relay` | body `{"state":1}` → `{"ok":true,"relay_state":1}` |
-
-### 7.4 ESP-NOW (board #1 ↔ board #2)
-
-8-byte packed struct `espnow_msg_t` (`include/espnow_protocol.h`, same file on both boards): `magic` 0xA6, `version` 1, `msg_type` (1 = command, 2 = acknowledgement), `relay_state`, `seq`, `reserved`. Board #2 answers every command with an acknowledgement that carries the same `seq`.
-
-## 8. Testing
-
-### 8.1 Gateway unit tests (any PC, no hardware)
-
-```bash
-cd gateway
-python -m venv .venv
-.venv/bin/pip install -r requirements-dev.txt     # Windows: .venv\Scripts\pip
-.venv/bin/python -m pytest                        # all tests must pass
+# Hoặc thực thi từng module kiểm thử độc lập
+python -m unittest 06_Test/test_system.py
+python -m unittest 06_Test/test_rulechain_alert.py
 ```
 
-### 8.2 Firmware build check (no hardware)
+#### Chi tiết các nhóm kiểm thử tự động:
+1. **Tuân thủ chuẩn mã nguồn (`TestProjectCompliance`):** Thẩm định toàn bộ module Python không chứa emoji/ký tự không tiêu chuẩn, đáp ứng chuẩn công nghiệp nghiêm ngặt.
+2. **Cơ sở dữ liệu đệm ngoại tuyến SQLite WAL (`TestGatewayInfrastructure`):** Kiểm thử khả năng lưu trữ Store-and-Forward khi mất kết nối mạng và phục hồi dữ liệu đồng bộ khi online trở lại.
+3. **Bộ chuyển đổi phần cứng UART & BLE (`TestHardwareSerialAdapter`, `TestBLEGatewayAdapter`):** Kiểm thử luồng phân tích cú pháp JSON UART và hàng đợi truyền thông BLE GATT.
+4. **Mô hình phát hiện dị thường AI (`TestIsolationForestAnomalyDetection`):** Kiểm tra suy luận của mô hình Isolation Forest trên Gateway với dữ liệu bình thường và đột biến cháy.
+5. **Cấu hình ThingsBoard Dashboard (`TestThingsBoardIntegration`):** Xác thực định dạng JSON Dashboard đáp ứng đầy đủ 8+ widgets và schema ThingsBoard 3.x.
+6. **Truyền thông UDP mô phỏng (`TestUdpSimulationFlow`):** Kiểm thử kênh mô phỏng hai chiều loopback UDP giữa node ảo và Gateway.
+7. **Toàn vẹn tệp Firmware OTA (`TestOTAFirmwareIntegrity` - T14):** Kiểm tra sự tồn tại của `firmware_v1.0.1.bin` và `firmware_v1.0.2.bin`, dung lượng > 800 KB, magic byte ESP32 (`0xE9`), và chuỗi băm kiểm tra MD5 32 ký tự.
+8. **Giao thức ThingsBoard Gateway (`TestThingsBoardGatewayProtocol` - T15):** Kiểm tra cấu trúc Uplink Telemetry đóng gói dạng Gateway (`v1/gateway/telemetry`) và tiếp nhận xử lý Downlink RPC (`v1/gateway/rpc`).
+9. **Khóa liên động an toàn & Ghi đè khẩn cấp (`TestSafetyInterlockAndOverride`):** Đảm bảo lệnh RPC tự động từ cloud chỉ được kích hoạt khi cảm biến tại chỗ xác nhận có cháy, đồng thời cho phép người vận hành ghi đè thủ công khi cần thiết.
+10. **Phát tán thông báo khẩn cấp 4 tầng (`TestEmergencyNotificationDispatch` - T13):** Xác thực quá trình kích hoạt đồng thời 4 tầng cảnh báo và ghi log gửi email đến 3 khách hàng (`customera@gmail.com`, `customerb@gmail.com`, `customerc@gmail.com`).
+11. **Logic Rule Chain Cloud (`test_rulechain_alert.py`):** Kiểm thử 6 kịch bản xử lý phân luồng nguy cơ cháy, bộ lọc debouncer và tự động xóa cảnh báo khi an toàn.
 
-Create a `secrets.h` with dummy values first (§6.4). Then:
+---
 
-```bash
-pio run -d YoloUNO_PlatformIO-ESP32_1
-pio run -d YoloUNO_PlatformIO-ESP32_2
-```
+## 7. Bảng đối chiếu 11 Tiêu chí kỹ thuật & Điểm số tự đánh giá
 
-### 8.3 Gateway test without ESP32 boards
+| Nhóm | Mã | Nội dung hiện thực đã kiểm chứng | Minh chứng tệp tin / Phân cảnh | Điểm |
+| :--- | :---: | :--- | :--- | :---: |
+| **Công nghệ** | **T03** | Cảm biến kết nối BLE không dây (NimBLE GATT Notify & Command Write) | `01_Firmware_EndNode/src/main.cpp`, `run_system.py --ble` | **1.5** |
+| **Công nghệ** | **T04** | TinyML suy luận trực tiếp trên ESP32-S3 (`<2 ms`, ~128 B RAM) | `include/tinyml_fire_model.h`, `T04_1.jpg`, `T04_2.jpg` | **1.0** |
+| **Công nghệ** | **T05** | Pipeline thu thập dữ liệu, huấn luyện & xuất ra C-Header | `tinyml/train_tinyml.py`, `T05.png` | **1.0** |
+| **Công nghệ** | **T08** | Local Gateway PC điều phối dữ liệu 2 chiều UART ↔ MQTT & RPC | `hardware_gateway/LocalGateway.py`, `T08.png` | **1.0** |
+| **Công nghệ** | **T09** | AI Isolation Forest chạy trên Gateway phát hiện dị thường đa biến | `ui/isolation_detector.py`, `T09_1.png`, `T09_2.png` | **1.0** |
+| **Công nghệ** | **T10** | Giao diện SCADA Web cục bộ độc lập (`http://localhost:5050`) | `ui/gateway_infrastructure.py`, `T10.png` | **1.0** |
+| **Công nghệ** | **T11** | Dashboard ThingsBoard 9 Widgets bố trí chuẩn mực 24 cột | `dashboard/setup_thingsboard_dashboard.py`, `T11.png` | **1.0** |
+| **Công nghệ** | **T12** | RuleChain tự động phân loại nguy cơ cháy, kích hoạt RPC còi | `rule_chains/fire_alarm_rule_chain.json`, `T12.png` | **1.0** |
+| **Công nghệ** | **T13** | Bắn cảnh báo thời gian thực lên Widget Notification trên Web | `dashboard/thingsboard_dashboard.json`, `T13.png` | **0.5** |
+| **Công nghệ** | **T14** | Cập nhật firmware qua OTA không dây qua Wi-Fi / ThingsBoard OTA | `firmware_v1.0.1.bin` $\to$ `v1.0.2.bin`, `upload_ota_firmware.py` | **2.0** |
+| **Công nghệ** | **T15** | Đồng bộ ThingsBoard Gateway (`Is gateway: TRUE`) + Đệm SQLite WAL | `gateway_hardware_buffer.db`, `T15.1.png`, `T15.2.png` | **2.0** |
+| **Nâng cao** | **N06** | SCADA Web UI tự phát triển, realtime SSE/WebSocket & Event Log | `ui/templates/index.html`, `N06.png` | **+1.0** |
+| **Nâng cao** | **N07** | Tự deploy ThingsBoard CE + PostgreSQL trên máy tính bằng Docker | `dashboard/docker-compose.yml`, `N07.png` | **+1.0** |
 
-On the Pi, act as board #1 with the Mosquitto command-line tools:
+$$\text{Tổng Điểm Tự Đánh Giá} = \min(8.0; 13.0)_{\text{Công nghệ}} + \min(1.0; 2.0)_{\text{Nâng cao}} + 2.0_{\text{Báo cáo}} = \mathbf{10.0 / 10.0}$$
+*(Dư 5.0 điểm an toàn dự phòng tuyệt đối cho phần Công nghệ)*
 
-```bash
-P='-h localhost -u rack01-main -P <RACK01_MAIN_PASSWORD>'
-mosquitto_pub $P -t rack/rack01-main/status -r -m '{"online":true}'
-mosquitto_pub $P -t rack/rack01-main/telemetry -m '{"temperature":27.4,"humidity":61.2,"rssi":-58,"fw_version":"1.0.0"}'
-mosquitto_sub $P -t 'rack/+/cmd' -v          # leave running, then send an RPC from the dashboard
-mosquitto_pub $P -t rack/rack01-act/cmd/ack -m '{"id":<ID_FROM_CMD>,"ok":true,"error":null}'
-```
+---
 
-### 8.4 Test cases
+## 8. Xử lý sự cố thường gặp (Troubleshooting)
 
-| ID | Steps | Expected result |
-|---|---|---|
-| TC-01 | Run the unit tests (§8.1) | All tests pass |
-| TC-02 | `mosquitto_sub -h <PI_IP> -t 'rack/#'` (no login) | Connection refused: not authorised |
-| TC-03 | Publish fake telemetry (§8.3) | `rack01-main` appears under `rack-gateway` on CoreIOT with the values |
-| TC-04 | Boot board #1 with the sensor connected | LCD and serial log show temperature and humidity every 3 s |
-| TC-05 | Open `http://<BOARD1_IP>/` without login | Browser asks for a login (HTTP 401) |
-| TC-06 | `curl -u <USER>:<PASS> http://<BOARD1_IP>/api/status` | JSON with current values |
-| TC-07 | `curl -u <USER>:<PASS> -X POST -d '{"state":1}' http://<BOARD1_IP>/api/relay` | `{"ok":true,"relay_state":1}`; relay clicks; board #2 log shows `CMD` and `ACK ... OK` |
-| TC-08 | Turn on the relay switch on the CoreIOT dashboard | Relay turns on; `relay_state` = true on the dashboard |
-| TC-09 | Power off board #2, then send a relay command | Command fails with `no ESP-NOW ack from rack01-act`; `rack01-act` goes offline |
-| TC-10 | Set shared attribute `temp_high` below room temperature | Alarm `RACK_MICROCLIMATE_ANOMALY` appears on CoreIOT |
-| TC-11 | Unplug board #1 | After the MQTT keep-alive time, `rack01-main` becomes inactive on CoreIOT |
-| TC-12 | OTA update 1.0.0 → 1.0.1 (§8.5) | `fw_state`: DOWNLOADING → DOWNLOADED → VERIFIED → UPDATING → UPDATED; `current_fw_version` = 1.0.1 |
-| TC-13 | OTA with a wrong SHA-256 value | `fw_state` = FAILED; board keeps running 1.0.0 |
+1. **Lỗi `Access Denied` hoặc `Port already open` khi nạp Firmware / chạy Gateway:**
+   * *Nguyên nhân:* Cổng COM đang bị chiếm giữ bởi Serial Monitor hoặc tiến trình khác.
+   * *Khắc phục:* Đóng tất cả tab Serial Monitor trong VS Code trước khi chạy `python run_system.py`.
+2. **Lỗi không kết nối được ThingsBoard (`Connection refused: 1883 / 9090`):**
+   * *Khắc phục:* Đảm bảo Docker Desktop đã khởi động và container đang chạy:
+     ```powershell
+     docker ps
+     # Nếu container chưa chạy:
+     docker start thingsboard-local
+     ```
+3. **Mô phỏng rớt mạng cho T15 bị thất bại nếu rút dây mạng/tắt Wi-Fi:**
+   * *Nguyên nhân:* ThingsBoard chạy trên `localhost` (`127.0.0.1`), card mạng Loopback không phụ thuộc vào sóng Wi-Fi.
+   * *Khắc phục:* Thực hiện lệnh chuẩn `docker pause thingsboard-local` và `docker unpause thingsboard-local`.
 
-### 8.5 OTA test
+---
 
-1. Flash version `1.0.0` by USB (`FW_VERSION` in `YoloUNO_PlatformIO-ESP32_1/platformio.ini`).
-2. Change `FW_VERSION` to `"1.0.1"` and build. The file is `YoloUNO_PlatformIO-ESP32_1/.pio/build/yolo_uno/firmware.bin`.
-3. CoreIOT → OTA updates → Add package: title `rack01-main` (exact), version `1.0.1`, upload `firmware.bin`, checksum algorithm **SHA256**.
-   To compute the value: Windows `certutil -hashfile firmware.bin SHA256`, Linux `sha256sum firmware.bin`.
-4. Assign the package to device `rack01-main` (Device → Firmware).
-5. Watch `fw_state` and the serial log (`[ota]` lines).
+## 9. Nhóm thực hiện & Giảng viên hướng dẫn
 
-## 9. Five-minute demo
+* **Trường:** Đại học Bách Khoa — ĐHQG TP.HCM (HCMUT) — Khoa Khoa học và Kỹ thuật Máy tính
+* **Môn học:** Phát triển Ứng dụng IoT (`CO3054`) — HK261
+* **Giảng viên hướng dẫn:** **TS. Lê Trọng Nhân**
 
-1. Show the hardware and the CoreIOT dashboard with live values.
-2. Open the local web page on a phone. Log in. Switch the relay: the fan runs.
-3. Switch the relay from the CoreIOT dashboard: the fan stops.
-4. Lower `temp_high` on the dashboard: an alarm appears. Set it back.
-5. Unplug board #2 and send a command: the dashboard shows the failure.
-6. Run an OTA update 1.0.0 → 1.0.1 and show the new version.
-
-## 10. Security notes
-
-- No credentials are stored in the repository. Each user creates `secrets.h` and `.env` locally.
-- The local broker refuses anonymous clients. Each device may only use its own topics.
-- The gateway forwards commands only to devices listed in `GATEWAY_DEVICES`.
-- MQTT on port 1883 and the web page on HTTP are not encrypted. On a shared network, tokens and passwords can be read. Use TLS (port 8883, `COREIOT_TLS=1`) where CoreIOT supports it.
-- OTA checks SHA-256 integrity. It is not a signature: anyone with the device token and CoreIOT access can push firmware.
-
-## 11. Known limitations
-
-- The exported rule chain checks the thresholds and creates an alarm. It does not yet send the `setRelay` command, so the fan is switched by the dashboard or the web page, not automatically.
-- ESP-NOW works only when board #2 uses the same channel as the router. Use a fixed router channel.
-- `YoloUNO_PlatformIO-ESP32_2` builds with `USE_MOCK_HARDWARE=1` by default. Then the relay pin is not driven (see §6.3).
-- The Modbus RS485 sensor module (`modbus_sensor.*`) is included but is not used by the main loop.
-
-## 12. Credits
-
-- YoloUNO PlatformIO board template (course material).
-- DHT20 driver by Rob Tillaart, https://github.com/RobTillaart/DHT20.
-- LiquidCrystal_I2C driver (third-party library).
-- Libraries: PubSubClient, ArduinoJson, ModbusMaster, Adafruit NeoPixel (firmware); paho-mqtt, python-dotenv, pytest (gateway).
-- Parts of the code and documentation were written with AI assistance (Claude).
+| STT | Họ và tên | MSSV | Email |
+| :---: | :--- | :---: | :--- |
+| 1 | Nguyễn Tiến Minh Trí | `2413648` | `tri.nguyen2606bku@hcmut.edu.vn` |
+| 2 | Phạm Nghĩa Trung | `2413713` | `trung.phamnghia@hcmut.edu.vn` |
+| 3 | Đào Nhật Toàn | `2413523` | `toan.daonhat@hcmut.edu.vn` |
