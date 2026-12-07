@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include "tinyml_microclimate_model.h"
 #include <Wire.h>
 #include <DHT20.h>
 #include <LiquidCrystal_I2C.h>
@@ -312,7 +313,7 @@ void publishTelemetry() {
 
   currentDewPointC = computeDewPointC(currentTempC, currentHumiPct);
   currentDewSpreadC = currentTempC - currentDewPointC;
-  currentTinyMlRisk = computeMicroclimateRisk(currentTempC, currentHumiPct, currentDewSpreadC);
+  currentTinyMlRisk = tinyml_predict_condensation_risk(currentTempC, currentHumiPct);
 
   updateAutoFanControl(currentTempC, currentDewSpreadC, currentTinyMlRisk);
   updateLcdDisplay();
