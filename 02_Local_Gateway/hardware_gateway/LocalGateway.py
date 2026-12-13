@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -475,6 +476,8 @@ class LocalHardwareGateway:
         }
         self.local_alarm_active = False
         self._hazard_alarm_active = False
+        self._prev_anomaly_state: Optional[int] = None
+        self._last_logged_fan_speed: Optional[int] = None
 
         # 6. CoreIOT / ThingsBoard MQTT Client
         self.current_fw_title = "yolo_uno_v101"
@@ -638,7 +641,6 @@ class LocalHardwareGateway:
                 return {}
             with self.telemetry_lock:
                 if method == "setState" and self.active_threshold_target == "humidity":
-                    # Nếu widget gửi bước nhảy nhỏ (vd 0.5 hoặc -0.5) thì cộng dồn, nếu gửi ngưỡng tuyệt đối thì gán
                     new_h = self.humidity_threshold + num if abs(num) <= 5.0 and num != self.humidity_threshold else num
                     self.humidity_threshold = round(max(10.0, min(100.0, float(new_h))), 2)
                 else:
@@ -668,6 +670,7 @@ class LocalHardwareGateway:
             return {"humidity_threshold": self.humidity_threshold}
 
         return {}
+
     def on_mqtt_message(self, client, userdata, msg):
         """Process RPC control messages or OTA/Threshold shared attributes from CoreIOT."""
         try:
@@ -679,26 +682,7 @@ class LocalHardwareGateway:
                 method = data_obj.get("method")
                 params = data_obj.get("params")
                 print(f"\n[CoreIOT Gateway RPC] Cloud Command: {method}({params}) [Device: {target_dev}, ID: {req_id}]")
-
-                state = self.rpc_state(method)
-                if state is not None:
-                    if req_id is not None and target_dev:
-                        client.publish(
-                            GATEWAY_RPC_TOPIC,
-                            json.dumps({"device": target_dev, "id": req_id, "data": state}),
-                        )
-                    return
-
-                local_cmd = self.rpc_command(method, params)
-                if "fan_speed" in local_cmd:
-                    self.command_queue.put(local_cmd)
-
-                if req_id is not None and target_dev:
-                    resp_payload = {"device": target_dev, "id": req_id, "data": {"success": True}}
-                    try:
-                        client.publish(GATEWAY_RPC_TOPIC, json.dumps(resp_payload))
-                    except Exception:
-                        pass
+                self._dispatch_rpc_response(client, msg.topic, method, params, target_dev, req_id)
 
             elif msg.topic.startswith("v1/devices/me/rpc/request/"):
                 req_id = msg.topic.split("/")[-1]
@@ -706,19 +690,7 @@ class LocalHardwareGateway:
                 method = rpc_data.get("method")
                 params = rpc_data.get("params")
                 print(f"\n[CoreIOT Device RPC] Cloud Command: {method}({params}) [ReqID: {req_id}]")
-
-                state = self.rpc_state(method)
-                if state is not None:
-                    resp_topic = f"v1/devices/me/rpc/response/{req_id}"
-                    client.publish(resp_topic, json.dumps({"value": state, "state": state}))
-                    return
-
-                local_cmd = self.rpc_command(method, params)
-                if "fan_speed" in local_cmd:
-                    self.command_queue.put(local_cmd)
-
-                resp_topic = f"v1/devices/me/rpc/response/{req_id}"
-                client.publish(resp_topic, json.dumps({"status": "SUCCESS", "applied": local_cmd}))
+                self._dispatch_rpc_response(client, msg.topic, method, params, None, req_id)
 
             elif msg.topic == "v1/devices/me/attributes" or msg.topic.startswith("v1/devices/me/attributes/response/"):
                 try:
@@ -753,35 +725,64 @@ class LocalHardwareGateway:
         fw_version = shared.get("fw_version")
         if not fw_title or not fw_version:
             return
-        if fw_version == self.current_fw_version:
+        if str(fw_version) == str(self.current_fw_version):
             return
         if self.ota_updating:
             print(f"[CoreIOT OTA] Update already running. Skipping {fw_title} {fw_version}.")
             return
 
-        print(f"\n=======================================================")
-        print(f"[CoreIOT Web OTA] New firmware package assigned from Web UI!")
+        print("\n=======================================================")
+        print("[CoreIOT Web OTA] New firmware package assigned from Web UI!")
         print(f"Title: {fw_title} | Version: {fw_version} | Size: {shared.get('fw_size')} bytes")
         print(f"Checksum: {shared.get('fw_checksum')} ({shared.get('fw_checksum_algorithm')})")
-        print(f"=======================================================\n")
+        print("=======================================================\n")
 
-        threading.Thread(target=self._perform_ota_update, args=(fw_title, fw_version, shared), daemon=True).start()
+        threading.Thread(
+            target=self._perform_ota_update,
+            args=(str(fw_title), str(fw_version), shared),
+            daemon=True,
+        ).start()
+
+    def _find_espota_script(self) -> Optional[str]:
+        """Locate espota.py from PlatformIO or Arduino cache."""
+        env_espota = os.environ.get("ESPOTA_PATH")
+        if env_espota and os.path.isfile(env_espota):
+            return env_espota
+
+        pio_candidates = list(Path.home().glob(".platformio/**/espota.py"))
+        if pio_candidates:
+            return str(pio_candidates[0])
+
+        for root in (Path.home() / "AppData" / "Local" / "Arduino15", Path.home() / ".arduino15", PROJECT_ROOT):
+            if root.exists():
+                for candidate in root.rglob("espota.py"):
+                    return str(candidate)
+
+        return shutil.which("espota.py")
 
     def _perform_ota_update(self, fw_title: str, fw_version: str, shared: Dict[str, Any]):
-        """Download firmware from CoreIOT and flash to ESP32-S3 via ArduinoOTA."""
+        """Download firmware from CoreIOT, verify checksum, and flash ESP32-S3 via ArduinoOTA."""
         self.ota_updating = True
         try:
-            print(f"[CoreIOT OTA] Step 1/4: Notifying CoreIOT: DOWNLOADING...")
+            print("[CoreIOT OTA] Step 1/4: Notifying CoreIOT: DOWNLOADING...")
             self.mqtt_client.publish(
                 TELEMETRY_TOPIC,
                 json.dumps({"current_fw_title": fw_title, "fw_state": "DOWNLOADING"}),
                 qos=1,
             )
+            self.buffer_repo.insert_event(
+                category="OTA",
+                severity="INFO",
+                message=f"Downloading firmware {fw_title} v{fw_version}",
+                meta={"fw_title": fw_title, "fw_version": fw_version},
+            )
 
+            q_title = urllib.parse.quote(fw_title)
+            q_ver = urllib.parse.quote(fw_version)
             if self.broker in ("localhost", "127.0.0.1"):
-                download_url = f"http://{self.broker}:9090/api/v1/{self.token}/firmware?title={fw_title}&version={fw_version}"
+                download_url = f"http://{self.broker}:9090/api/v1/{self.token}/firmware?title={q_title}&version={q_ver}"
             else:
-                download_url = f"https://{self.broker}/api/v1/{self.token}/firmware?title={fw_title}&version={fw_version}"
+                download_url = f"https://{self.broker}/api/v1/{self.token}/firmware?title={q_title}&version={q_ver}"
 
             print(f"[CoreIOT OTA] Downloading firmware binary from: {download_url}")
             ota_dir = PROJECT_ROOT.parent / "01_Firmware_EndNode" / ".pio" / "build" / "yolo_uno_v101"
@@ -798,7 +799,7 @@ class LocalHardwareGateway:
             expected_checksum = shared.get("fw_checksum")
             checksum_algo = str(shared.get("fw_checksum_algorithm") or "SHA256").strip().upper()
             if expected_checksum:
-                if checksum_algo == "SHA256":
+                if checksum_algo in ("SHA256", "SHA-256", "SHA_256"):
                     hasher = hashlib.sha256()
                 elif checksum_algo == "MD5":
                     hasher = hashlib.md5()
@@ -812,21 +813,26 @@ class LocalHardwareGateway:
                     raise RuntimeError(
                         f"Checksum mismatch ({checksum_algo}): expected {expected_checksum}, got {actual_checksum}"
                     )
+                print(f"[CoreIOT OTA] Checksum verified ({checksum_algo}): {actual_checksum}")
 
             self.mqtt_client.publish(TELEMETRY_TOPIC, json.dumps({"fw_state": "DOWNLOADED"}), qos=1)
             self.mqtt_client.publish(TELEMETRY_TOPIC, json.dumps({"fw_state": "VERIFIED"}), qos=1)
+            self.buffer_repo.insert_event(
+                category="OTA",
+                severity="INFO",
+                message=f"Checksum verified ({checksum_algo}) for {fw_title} v{fw_version}",
+                meta={"fw_title": fw_title, "fw_version": fw_version, "bytes": downloaded_size},
+            )
 
-            print(f"[CoreIOT OTA] Step 3/4: Notifying CoreIOT: UPDATING. Flashing ESP32-S3...")
+            print("[CoreIOT OTA] Step 3/4: Notifying CoreIOT: UPDATING. Flashing ESP32-S3...")
             self.mqtt_client.publish(TELEMETRY_TOPIC, json.dumps({"fw_state": "UPDATING"}), qos=1)
 
-            espota_candidates = list(Path.home().glob(".platformio/**/espota.py"))
-            espota_tool = str(espota_candidates[0]) if espota_candidates else None
-
+            espota_tool = self._find_espota_script()
             target_ip = self.esp32_ip or os.getenv("ESP32_IP")
             if not target_ip:
                 raise RuntimeError("ESP32-S3 is not connected / Wi-Fi IP unavailable for OTA.")
             if not espota_tool:
-                raise RuntimeError("PlatformIO espota.py tool not found; cannot flash ESP32-S3.")
+                raise RuntimeError("espota.py tool not found; cannot flash ESP32-S3.")
 
             print(f"[CoreIOT OTA] Pushing binary over Wi-Fi via ArduinoOTA to {target_ip}:3232...")
             cmd = [sys.executable, espota_tool, "-i", target_ip, "-p", "3232", "-f", str(fw_file)]
@@ -834,15 +840,18 @@ class LocalHardwareGateway:
             if proc.returncode != 0:
                 err_detail = (proc.stderr or proc.stdout or "").strip()
                 raise RuntimeError(f"ArduinoOTA flash failed (exit code {proc.returncode}): {err_detail}")
-            print(f"[CoreIOT OTA] Wireless ArduinoOTA flash succeeded!")
+            print("[CoreIOT OTA] Wireless ArduinoOTA flash succeeded!")
 
             time.sleep(3)
             self.current_fw_title = fw_title
             self.current_fw_version = fw_version
-            print(f"\n=======================================================")
-            print(f"[CoreIOT Web OTA] Step 4/4: Firmware update SUCCESS!")
+            with self.telemetry_lock:
+                self.latest_telemetry["fw_version"] = self.current_fw_version
+
+            print("\n=======================================================")
+            print("[CoreIOT Web OTA] Step 4/4: Firmware update SUCCESS!")
             print(f"Device updated to: {self.current_fw_title} {self.current_fw_version}")
-            print(f"=======================================================\n")
+            print("=======================================================\n")
             self.mqtt_client.publish(
                 TELEMETRY_TOPIC,
                 json.dumps({
@@ -852,13 +861,28 @@ class LocalHardwareGateway:
                 }),
                 qos=1,
             )
+            self.buffer_repo.insert_event(
+                category="OTA",
+                severity="INFO",
+                message=f"Firmware update SUCCESS: {fw_title} v{fw_version} on {target_ip}",
+                meta={"fw_title": fw_title, "fw_version": fw_version, "ip": target_ip},
+            )
 
         except Exception as e:
             print(f"[CoreIOT OTA Failure] {e}")
-            self.mqtt_client.publish(
-                TELEMETRY_TOPIC,
-                json.dumps({"fw_state": "FAILED", "fw_error": str(e)}),
-                qos=1,
+            try:
+                self.mqtt_client.publish(
+                    TELEMETRY_TOPIC,
+                    json.dumps({"fw_state": "FAILED", "fw_error": str(e)}),
+                    qos=1,
+                )
+            except Exception:
+                pass
+            self.buffer_repo.insert_event(
+                category="OTA",
+                severity="ERROR",
+                message=f"OTA failed for {fw_title} v{fw_version}: {e}",
+                meta={"fw_title": fw_title, "fw_version": fw_version},
             )
         finally:
             self.ota_updating = False
@@ -869,7 +893,10 @@ class LocalHardwareGateway:
         while self.running:
             try:
                 cmd = self.command_queue.get(timeout=1.0)
-                self.adapter.write_command(cmd)
+                sent = self.adapter.write_command(cmd)
+                if not sent and self.transport != "ble":
+                    if hasattr(self.adapter, "open") and self.adapter.open():
+                        self.adapter.write_command(cmd)
 
                 with self.telemetry_lock:
                     for k, v in cmd.items():
@@ -927,10 +954,18 @@ class LocalHardwareGateway:
     # --- Web Local Monitor UI Providers ---
     def web_data_provider(self) -> Dict[str, Any]:
         with self.telemetry_lock:
-            return dict(self.latest_telemetry)
+            snap = dict(self.latest_telemetry)
+            snap["buffer_count"] = self.buffer_repo.count_unsynced()
+            return snap
 
     def web_command_consumer(self, cmd: Dict[str, Any]):
         print(f"\n[Web Monitor Control] Command dispatched from station UI: {cmd}")
+        self.buffer_repo.insert_event(
+            category="CONTROL",
+            severity="INFO",
+            message=f"Local SCADA command dispatched: {json.dumps(cmd)}",
+            meta=cmd,
+        )
         self.command_queue.put(cmd)
 
     def _dispatch_rpc_response(
@@ -941,19 +976,24 @@ class LocalHardwareGateway:
             if msg_topic == GATEWAY_RPC_TOPIC and req_id is not None and target_dev:
                 client.publish(GATEWAY_RPC_TOPIC, json.dumps({"device": target_dev, "id": req_id, "data": state}))
             elif req_id is not None:
-                # Return plain numeric value so Value stepper with converter="None" parses it directly
                 client.publish(f"v1/devices/me/rpc/response/{req_id}", json.dumps(state))
             return
 
         local_cmd = self.rpc_command(method, params)
         if "fan_speed" in local_cmd:
+            self.buffer_repo.insert_event(
+                category="CONTROL",
+                severity="INFO",
+                message=f"CoreIOT RPC command dispatched: {json.dumps(local_cmd)}",
+                meta={"method": method, "command": local_cmd},
+            )
             self.command_queue.put(local_cmd)
 
         if msg_topic == GATEWAY_RPC_TOPIC and req_id is not None and target_dev:
             client.publish(GATEWAY_RPC_TOPIC, json.dumps({"device": target_dev, "id": req_id, "data": {"success": True}}))
         elif req_id is not None:
             client.publish(f"v1/devices/me/rpc/response/{req_id}", json.dumps({"status": "SUCCESS", "applied": local_cmd}))
-            
+
     def dispatch_hazard_log(self, payload: Dict[str, Any], force: bool = False) -> None:
         """Record microclimate/condensation hazard event to gateway log."""
         now_ts = time.time()
@@ -1049,13 +1089,45 @@ class LocalHardwareGateway:
                 payload["alarm_status"] = "NORMAL (SAFE)"
                 payload["alarm_notification"] = "[SAFE] Microclimate within normal bounds."
 
+            if alarm_changed:
+                self.buffer_repo.insert_event(
+                    category="ALARM",
+                    severity="HAZARD" if sensor_alarm else "NORMAL",
+                    message=payload.get("alarm_notification", "State changed"),
+                    meta={"temp": t_val, "humi": h_val, "dew_spread": sp_val, "fan_speed": payload.get("fan_speed", 0)},
+                )
+
+            anom_int = 1 if int(is_anom) == 1 else 0
+            if self._prev_anomaly_state is None or anom_int != self._prev_anomaly_state:
+                anom_label = "ANOMALY" if anom_int == 1 else "NORMAL"
+                prev_label = "INIT" if self._prev_anomaly_state is None else ("ANOMALY" if self._prev_anomaly_state == 1 else "NORMAL")
+                self._prev_anomaly_state = anom_int
+                if prev_label != "INIT":
+                    self.buffer_repo.insert_event(
+                        category="ANOMALY",
+                        severity="WARN" if anom_int == 1 else "INFO",
+                        message=f"Anomaly state changed: {prev_label} -> {anom_label} (score={anom_score:.2f})",
+                        meta={"is_anomaly": anom_int, "anomaly_score": anom_score, "temp": t_val, "humi": h_val},
+                    )
+
+            fan_spd = int(payload.get("fan_speed", 0) or 0)
+            if self._last_logged_fan_speed is None or fan_spd != self._last_logged_fan_speed:
+                prev_fan = self._last_logged_fan_speed
+                self._last_logged_fan_speed = fan_spd
+                if prev_fan is not None:
+                    self.buffer_repo.insert_event(
+                        category="FAN",
+                        severity="INFO",
+                        message=f"Fan speed changed: {prev_fan}% -> {fan_spd}%",
+                        meta={"prev_fan_speed": prev_fan, "fan_speed": fan_spd, "source": "telemetry"},
+                    )
+
             with self.telemetry_lock:
                 self.latest_telemetry.update(payload)
                 self.latest_telemetry["last_seen"] = int(now_ts)
                 cloud_ready = self.latest_telemetry["cloud_connected"]
 
             tinyml_risk = float(payload.get("tinyml_risk", 0.0) or 0.0)
-            fan_spd = int(payload.get("fan_speed", 0) or 0)
             rx_tag = "BLE RX ESP32-S3" if self.transport == "ble" else "UART RX ESP32-S3"
             print(
                 f"[{rx_tag}] Temp: {t_val:.2f} C | Humi: {h_val:.2f}% | "
@@ -1082,6 +1154,7 @@ class LocalHardwareGateway:
 
         except Exception as parse_err:
             print(f"[Gateway Processing Error] {parse_err}")
+
     # --- Main Gateway Loop ---
     def run(self):
         self.running = True
@@ -1096,7 +1169,11 @@ class LocalHardwareGateway:
         print(f" -> Web Local Monitor UI : http://localhost:{self.web_monitor.port}")
         print("=" * 65)
 
-        self.web_monitor.start(self.web_data_provider, self.web_command_consumer)
+        self.web_monitor.start(
+            self.web_data_provider,
+            self.web_command_consumer,
+            events_provider=self.buffer_repo.fetch_events,
+        )
 
         threading.Thread(target=self.command_worker, daemon=True).start()
         threading.Thread(target=self.sync_worker, daemon=True).start()

@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -277,13 +278,23 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         }
 
         button.auto-btn {
-            background-color: #0284c7;
-            border-color: #0284c7;
-            color: #ffffff;
+            background-color: #64748b;
+            border-color: #475569;
+            color: #f8fafc;
         }
 
         button.auto-btn:hover {
-            background-color: #0369a1;
+            background-color: #475569;
+        }
+
+        button.auto-btn.active {
+            background-color: #059669;
+            border-color: #047857;
+            color: #ffffff;
+        }
+
+        button.auto-btn.active:hover {
+            background-color: #047857;
         }
 
         .ai-row {
@@ -316,6 +327,11 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 
         .log-card {
             margin-top: 16px;
+        }
+
+        .log-actions {
+            display: flex;
+            gap: 8px;
         }
 
         .log-stream {
@@ -423,7 +439,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                         <button onclick="postFanSpeed(0)">0%</button>
                         <button onclick="postFanSpeed(50)">50%</button>
                         <button onclick="postFanSpeed(100)">100%</button>
-                        <button class="auto-btn" onclick="postFanSpeed(-1)">AUTO</button>
+                        <button id="btn-auto" class="auto-btn" onclick="toggleAutoFan()">AUTO: OFF</button>
                     </div>
                 </div>
 
@@ -460,6 +476,19 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             </ul>
         </div>
 
+        <div class="card log-card">
+            <div class="card-top">
+                <h2>Persisted Event Log (SQLite)</h2>
+                <div class="log-actions">
+                    <button onclick="clearEventView()">Clear View</button>
+                    <button onclick="refreshEvents(true)">Refresh Events</button>
+                </div>
+            </div>
+            <ul id="event-list" class="log-stream">
+                <li>[Ready] Waiting for persisted events from /api/events...</li>
+            </ul>
+        </div>
+
         <div class="foot">
             Smart Microclimate Monitoring and Anomaly Detection for Network Racks &bull; Local Monitor :5050
         </div>
@@ -467,9 +496,26 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 
     <script>
         let prevStamp = 0;
+        let autoFanEnabled = false;
+        let autoHoldUntil = 0;
+        let lastEventsSignature = "";
+
+        function setAutoFanState(enabled) {
+            autoFanEnabled = Boolean(enabled);
+            const btn = document.getElementById("btn-auto");
+            if (!btn) return;
+            if (autoFanEnabled) {
+                btn.textContent = "AUTO: ON";
+                btn.className = "auto-btn active";
+            } else {
+                btn.textContent = "AUTO: OFF";
+                btn.className = "auto-btn";
+            }
+        }
 
         function pushLog(msg) {
             const list = document.getElementById("log-list");
+            if (!list) return;
             const li = document.createElement("li");
             li.textContent = "[" + new Date().toLocaleTimeString() + "] " + msg;
             list.appendChild(li);
@@ -480,15 +526,34 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         }
 
         function wipeLog() {
-            document.getElementById("log-list").innerHTML = "";
+            const list = document.getElementById("log-list");
+            if (list) list.innerHTML = "";
+        }
+
+        function clearEventView() {
+            const el = document.getElementById("event-list");
+            lastEventsSignature = "__CLEARED__";
+            if (el) {
+                el.innerHTML = "<li>[Cleared] Event view cleared. Click Refresh Events to reload from SQLite.</li>";
+            }
         }
 
         function previewFan(v) {
+            autoHoldUntil = 0;
+            setAutoFanState(false);
             document.getElementById("v-fan").textContent = v;
         }
 
         async function postFanSpeed(speed) {
-            const body = { fan_speed: speed };
+            const numSpeed = Number(speed);
+            if (numSpeed === -1) {
+                autoHoldUntil = Date.now() + 5000;
+                setAutoFanState(true);
+            } else {
+                autoHoldUntil = 0;
+                setAutoFanState(false);
+            }
+            const body = { fan_speed: numSpeed };
             try {
                 const res = await fetch("/api/control", {
                     method: "POST",
@@ -499,12 +564,55 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                 if (res.ok) {
                     pushLog("Command sent: " + JSON.stringify(body));
                     refreshData();
+                    refreshEvents(true);
                 } else {
                     pushLog("Command rejected: " + (out.error || "error"));
                 }
             } catch (e) {
                 pushLog("Control request failed: " + e);
             }
+        }
+
+        function toggleAutoFan() {
+            if (autoFanEnabled) {
+                postFanSpeed(0);
+            } else {
+                postFanSpeed(-1);
+            }
+        }
+
+        async function refreshEvents(forceRender = false) {
+            const el = document.getElementById("event-list");
+            if (!el) return;
+            try {
+                const res = await fetch("/api/events?limit=40", { cache: "no-store" });
+                if (!res.ok) return;
+                const rows = await res.json();
+                if (!Array.isArray(rows)) return;
+
+                const ordered = rows.slice().reverse();
+                const sig = ordered.map(ev => `${ev.id || ""}|${ev.timestamp || ""}|${ev.message || ""}`).join("||");
+                if (!forceRender && sig === lastEventsSignature) {
+                    return;
+                }
+                lastEventsSignature = sig;
+
+                const frag = document.createDocumentFragment();
+                if (ordered.length === 0) {
+                    const li = document.createElement("li");
+                    li.textContent = "[Empty] No persisted events in SQLite.";
+                    frag.appendChild(li);
+                } else {
+                    ordered.forEach(ev => {
+                        const li = document.createElement("li");
+                        const dt = new Date((ev.timestamp || 0) * 1000).toLocaleTimeString();
+                        li.textContent = "[" + dt + "] [" + (ev.severity || "INFO") + "] [" + (ev.category || "SYSTEM") + "] " + (ev.message || "");
+                        frag.appendChild(li);
+                    });
+                }
+                el.replaceChildren(frag);
+                el.scrollTop = el.scrollHeight;
+            } catch (_) {}
         }
 
         async function refreshData() {
@@ -552,11 +660,15 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                 const anom = Number(d.is_anomaly ?? 0);
                 const score = Number(d.anomaly_score ?? 0.0);
 
+                const manualHold = Date.now() < autoHoldUntil;
+                const isAuto = manualHold || (fan === -1) || (d.fan_mode === "AUTO");
+                setAutoFanState(isAuto);
+
                 document.getElementById("v-temp").textContent = Number.isFinite(t) ? t.toFixed(1) : "--.-";
                 document.getElementById("v-humi").textContent = Number.isFinite(h) ? h.toFixed(1) : "--.-";
                 document.getElementById("v-dew").textContent = Number.isFinite(td) ? td.toFixed(1) : "--.-";
                 document.getElementById("v-spread").textContent = Number.isFinite(sp) ? sp.toFixed(1) : "--.-";
-                document.getElementById("v-fan").textContent = Number.isFinite(fan) ? Math.round(fan) : 0;
+                document.getElementById("v-fan").textContent = isAuto ? "AUTO" : (Number.isFinite(fan) ? Math.round(fan) : 0);
                 document.getElementById("v-fw").textContent = "FW v" + (d.fw_version || "1.0.1");
 
                 const slider = document.getElementById("fan-range");
@@ -568,13 +680,12 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                 document.getElementById("v-anom").textContent = anom === 1 ? "ANOMALY" : "NORMAL";
                 document.getElementById("v-score").textContent = Number.isFinite(score) ? score.toFixed(2) : "0.00";
 
+                const hasEnvData = Number.isFinite(t) && Number.isFinite(h) && Number.isFinite(sp) &&
+                                   !(t === 0 && h === 0 && sp === 0 && seen === 0);
                 const alertFlag = (anom === 1) || (riskPct >= 70) ||
-                                  (Number.isFinite(t) && t >= 33.0) ||
-                                  (Number.isFinite(h) && h >= 85.0) ||
-                                  (Number.isFinite(sp) && sp <= 2.5);
+                                  (hasEnvData && (t >= 33.0 || h >= 85.0 || sp <= 2.5));
                 const warnFlag = !alertFlag && ((riskPct >= 40) ||
-                                 (Number.isFinite(h) && h >= 80.0) ||
-                                 (Number.isFinite(sp) && sp <= 3.5));
+                                 (hasEnvData && (h >= 80.0 || sp <= 3.5)));
 
                 const strip = document.getElementById("alert-strip");
                 const envChip = document.getElementById("chip-env");
@@ -612,7 +723,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                         "H=" + (Number.isFinite(h) ? h.toFixed(1) : "?") + "% | " +
                         "Td=" + (Number.isFinite(td) ? td.toFixed(1) : "?") + "C | " +
                         "Spread=" + (Number.isFinite(sp) ? sp.toFixed(1) : "?") + "C | " +
-                        "Fan=" + Math.round(fan) + "% | " +
+                        "Fan=" + (isAuto ? "AUTO" : (Math.round(fan) + "%")) + " | " +
                         "Risk=" + riskPct.toFixed(1) + "%"
                     );
                 }
@@ -620,11 +731,14 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         }
 
         setInterval(refreshData, 500);
+        setInterval(() => refreshEvents(false), 3000);
         refreshData();
+        refreshEvents(true);
     </script>
 </body>
 </html>
 """
+
 
 class OfflineBufferRepository:
     """
@@ -656,6 +770,16 @@ class OfflineBufferRepository:
                         synced INTEGER DEFAULT 0
                     )
                 """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS event_log (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        category TEXT NOT NULL,
+                        severity TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        meta_json TEXT,
+                        timestamp REAL NOT NULL
+                    )
+                """)
                 conn.commit()
             finally:
                 conn.close()
@@ -669,6 +793,58 @@ class OfflineBufferRepository:
                     (json.dumps(payload), time.time(), int(synced)),
                 )
                 conn.commit()
+            finally:
+                conn.close()
+
+    def insert_event(
+        self,
+        category: str,
+        severity: str,
+        message: str,
+        meta: Optional[Dict[str, Any]] = None,
+        timestamp: Optional[float] = None,
+    ):
+        ts = float(timestamp if timestamp is not None else time.time())
+        meta_str = json.dumps(meta) if meta is not None else None
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO event_log (category, severity, message, meta_json, timestamp) VALUES (?, ?, ?, ?, ?)",
+                    (str(category), str(severity), str(message), meta_str, ts),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def fetch_events(self, limit: int = 50) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(500, int(limit)))
+        with self.lock:
+            conn = self._connect()
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT id, category, severity, message, meta_json, timestamp FROM event_log ORDER BY id DESC LIMIT ?",
+                    (safe_limit,),
+                )
+                rows = cursor.fetchall()
+                result: List[Dict[str, Any]] = []
+                for r_id, cat, sev, msg, meta_raw, ts in rows:
+                    meta_obj: Optional[Dict[str, Any]] = None
+                    if meta_raw:
+                        try:
+                            meta_obj = json.loads(meta_raw)
+                        except Exception:
+                            meta_obj = None
+                    result.append({
+                        "id": r_id,
+                        "category": cat,
+                        "severity": sev,
+                        "message": msg,
+                        "meta": meta_obj,
+                        "timestamp": ts,
+                    })
+                return result
             finally:
                 conn.close()
 
@@ -731,9 +907,11 @@ class OfflineBufferRepository:
             finally:
                 conn.close()
 
+
 def create_web_handler(
     data_provider: Callable[[], Dict[str, Any]],
     command_consumer: Callable[[Dict[str, Any]], None],
+    events_provider: Optional[Callable[[int], List[Dict[str, Any]]]] = None,
 ):
     """Factory creating an HTTP request handler for Local Monitor UI and REST API."""
 
@@ -742,18 +920,34 @@ def create_web_handler(
             pass
 
         def do_GET(self):
-            if self.path in ("/", "/index.html"):
+            parsed = urllib.parse.urlparse(self.path)
+            path_only = parsed.path
+            if path_only in ("/", "/index.html"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
                 self.wfile.write(HTML_DASHBOARD.encode("utf-8"))
-            elif self.path == "/api/telemetry":
+            elif path_only == "/api/telemetry":
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 snapshot = data_provider()
                 self.wfile.write(json.dumps(snapshot).encode("utf-8"))
+            elif path_only == "/api/events":
+                qs = urllib.parse.parse_qs(parsed.query)
+                limit_val = 40
+                if "limit" in qs and qs["limit"]:
+                    try:
+                        limit_val = int(qs["limit"][0])
+                    except ValueError:
+                        limit_val = 40
+                events = events_provider(limit_val) if events_provider else []
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(json.dumps(events).encode("utf-8"))
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -795,8 +989,9 @@ class EmbeddedWebMonitor:
         self,
         data_provider: Callable[[], Dict[str, Any]],
         command_consumer: Callable[[Dict[str, Any]], None],
+        events_provider: Optional[Callable[[int], List[Dict[str, Any]]]] = None,
     ):
-        handler_cls = create_web_handler(data_provider, command_consumer)
+        handler_cls = create_web_handler(data_provider, command_consumer, events_provider=events_provider)
         socketserver.TCPServer.allow_reuse_address = True
         try:
             self.server = socketserver.TCPServer((self.host, self.port), handler_cls)
