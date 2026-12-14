@@ -30,7 +30,7 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import paho.mqtt.client as mqtt
 import serial
@@ -58,6 +58,7 @@ except ImportError:
 DEFAULT_BAUDRATE = 115200
 DEFAULT_PORT = "COM3" if sys.platform == "win32" else "/dev/ttyUSB0"
 WEB_PORT = 5050
+DEFAULT_OTA_DELAY_SEC = float(os.getenv("OTA_DELAY_SEC", "60"))
 
 # CoreIOT Cloud Broker configuration
 BROKER_ADDRESS = "app.coreiot.io"
@@ -422,6 +423,7 @@ class LocalHardwareGateway:
         device_name: str = DEFAULT_DEVICE_NAME,
         use_gateway_api: bool = False,
         esp32_ip: Optional[str] = None,
+        ota_delay_sec: float = DEFAULT_OTA_DELAY_SEC,
     ):
         # 1. Offline storage repository (SQLite WAL)
         self.db_path = PROJECT_ROOT / "gateway_hardware_buffer.db"
@@ -466,6 +468,7 @@ class LocalHardwareGateway:
             "risk_label": "SAFE",
             "alert": 0,
             "fw_version": "1.0.1",
+            "wifi_status": "DISCONNECTED / NO_IP",
             "is_anomaly": 0,
             "anomaly_score": 0.0,
             "timestamp": time.time(),
@@ -479,11 +482,14 @@ class LocalHardwareGateway:
         self._prev_anomaly_state: Optional[int] = None
         self._last_logged_fan_speed: Optional[int] = None
 
-        # 6. CoreIOT / ThingsBoard MQTT Client
+        # 6. CoreIOT / ThingsBoard MQTT Client & OTA state
         self.current_fw_title = "yolo_uno_v101"
         self.current_fw_version = "1.0.1"
         self.esp32_ip: Optional[str] = esp32_ip
         self.ota_updating = False
+        self.ota_startup_delay_sec = max(0.0, float(ota_delay_sec))
+        self._pending_ota_pkg: Optional[Tuple[str, str, Dict[str, Any]]] = None
+        self._ota_delay_timer: Optional[threading.Timer] = None
         self.last_alert_dispatch_ts = 0.0
 
         try:
@@ -501,6 +507,25 @@ class LocalHardwareGateway:
         self.web_monitor = EmbeddedWebMonitor(host="0.0.0.0", port=web_port)
         self.running = False
 
+    def _get_device_fw_and_wifi_status(self) -> Tuple[str, str]:
+        """Return (current_firmware, wifi_status) safely from telemetry and gateway state."""
+        with self.telemetry_lock:
+            snap = dict(self.latest_telemetry)
+            cur_fw = (
+                snap.get("fw_version")
+                or snap.get("firmware")
+                or self.current_fw_version
+                or "1.0.1"
+            )
+            esp_ip = snap.get("ip") or snap.get("wifi_ip") or self.esp32_ip
+            if esp_ip and str(esp_ip).strip().lower() not in ("", "none", "0.0.0.0"):
+                wifi_state = f"CONNECTED ({esp_ip})"
+            elif snap.get("wifi_connected") or snap.get("wifi") is True:
+                wifi_state = "CONNECTED (NO_IP)"
+            else:
+                wifi_state = "DISCONNECTED / NO_IP"
+        return str(cur_fw), wifi_state
+
     def _publish_thresholds_to_cloud(self):
         with self.telemetry_lock:
             t_th = self.temp_threshold
@@ -516,8 +541,9 @@ class LocalHardwareGateway:
 
     # --- CoreIOT MQTT Callbacks ---
     def on_mqtt_connect(self, client, userdata, flags, rc):
+        cur_fw, wifi_state = self._get_device_fw_and_wifi_status()
         if rc == 0:
-            print(f"\n[CoreIOT Cloud] Connected successfully to {self.broker}")
+            print(f"\n[CoreIOT Cloud] Connected successfully to {self.broker} (current_fw={cur_fw}, wifi_status={wifi_state})")
             with self.telemetry_lock:
                 self.latest_telemetry["cloud_connected"] = True
             if self.use_gateway_api:
@@ -538,6 +564,7 @@ class LocalHardwareGateway:
                 json.dumps({
                     "current_fw_title": self.current_fw_title,
                     "current_fw_version": self.current_fw_version,
+                    "wifi_status": wifi_state,
                     "fw_state": "UPDATED",
                     "temp_threshold": self.temp_threshold,
                     "humidity_threshold": self.humidity_threshold,
@@ -545,15 +572,20 @@ class LocalHardwareGateway:
             )
             print(
                 f"[CoreIOT Cloud] Initialized OTA & Threshold state "
-                f"(TempTh={self.temp_threshold}, HumiTh={self.humidity_threshold})"
+                f"(current_fw={cur_fw}, wifi_status={wifi_state}, "
+                f"TempTh={self.temp_threshold}, HumiTh={self.humidity_threshold})"
             )
         else:
-            print(f"[CoreIOT Cloud] Connection failed with result code {rc}")
+            print(f"[CoreIOT Cloud] Connection failed with result code {rc} (current_fw={cur_fw}, wifi_status={wifi_state})")
             with self.telemetry_lock:
                 self.latest_telemetry["cloud_connected"] = False
 
     def on_mqtt_disconnect(self, client, userdata, rc):
-        print(f"\n[CoreIOT Cloud] Connection lost (code: {rc}). Switching to local offline buffering mode.")
+        cur_fw, wifi_state = self._get_device_fw_and_wifi_status()
+        print(
+            f"\n[CoreIOT Cloud] Connection lost (code: {rc}, current_fw={cur_fw}, wifi_status={wifi_state}). "
+            "Switching to local offline buffering mode."
+        )
         with self.telemetry_lock:
             self.latest_telemetry["cloud_connected"] = False
 
@@ -725,23 +757,96 @@ class LocalHardwareGateway:
         fw_version = shared.get("fw_version")
         if not fw_title or not fw_version:
             return
+        cur_fw, wifi_state = self._get_device_fw_and_wifi_status()
         if str(fw_version) == str(self.current_fw_version):
             return
         if self.ota_updating:
-            print(f"[CoreIOT OTA] Update already running. Skipping {fw_title} {fw_version}.")
+            print(
+                f"[CoreIOT OTA] Update already running. Skipping {fw_title} v{fw_version} "
+                f"(current_fw={cur_fw}, wifi_status={wifi_state})."
+            )
             return
 
         print("\n=======================================================")
         print("[CoreIOT Web OTA] New firmware package assigned from Web UI!")
-        print(f"Title: {fw_title} | Version: {fw_version} | Size: {shared.get('fw_size')} bytes")
-        print(f"Checksum: {shared.get('fw_checksum')} ({shared.get('fw_checksum_algorithm')})")
+        print(f"Current FW : {cur_fw} | Wi-Fi Status: {wifi_state}")
+        print(f"Target FW  : {fw_title} v{fw_version} | Size: {shared.get('fw_size')} bytes")
+        print(f"Checksum   : {shared.get('fw_checksum')} ({shared.get('fw_checksum_algorithm')})")
         print("=======================================================\n")
 
+        self._pending_ota_pkg = (str(fw_title), str(fw_version), dict(shared))
+
+        if self.ota_startup_delay_sec > 0:
+            if self._ota_delay_timer is not None:
+                self._ota_delay_timer.cancel()
+            print(
+                f"[CoreIOT OTA] Waiting {self.ota_startup_delay_sec:.0f}s before starting OTA "
+                f"{fw_title} v{fw_version} (current_fw={cur_fw}, wifi_status={wifi_state})..."
+            )
+            self._ota_delay_timer = threading.Timer(
+                self.ota_startup_delay_sec,
+                self._run_pending_ota_if_idle,
+            )
+            self._ota_delay_timer.daemon = True
+            self._ota_delay_timer.start()
+        else:
+            print(
+                f"[CoreIOT OTA] Delay is 0 -> Holding {fw_title} v{fw_version} until manual trigger "
+                f"(current_fw={cur_fw}, wifi_status={wifi_state})..."
+            )
+
+    def _run_pending_ota_if_idle(self):
+        if self.ota_updating or not self._pending_ota_pkg:
+            return
+        fw_title, fw_version, shared = self._pending_ota_pkg
+        cur_fw, wifi_state = self._get_device_fw_and_wifi_status()
+        print(
+            f"[CoreIOT OTA] Delay elapsed ({self.ota_startup_delay_sec:.0f}s). "
+            f"Starting OTA {fw_title} v{fw_version} (current_fw={cur_fw}, wifi_status={wifi_state})..."
+        )
+        self._perform_ota_update(fw_title, fw_version, shared)
+
+    def trigger_manual_ota(
+        self, fw_title: Optional[str] = None, fw_version: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Trigger OTA update on demand (from Web UI button or /api/ota/trigger)."""
+        cur_fw, wifi_state = self._get_device_fw_and_wifi_status()
+        if self.ota_updating:
+            return {
+                "ok": False,
+                "message": "OTA is already running.",
+                "current_fw": cur_fw,
+                "wifi_status": wifi_state,
+            }
+
+        if self._ota_delay_timer is not None:
+            self._ota_delay_timer.cancel()
+            self._ota_delay_timer = None
+
+        pending_title, pending_ver, pending_shared = (
+            self._pending_ota_pkg if self._pending_ota_pkg else ("yolo_firmware", "1.0.2", {})
+        )
+        target_title = str(fw_title or pending_title)
+        target_ver = str(fw_version or pending_ver)
+        shared = dict(pending_shared)
+        shared.setdefault("fw_title", target_title)
+        shared.setdefault("fw_version", target_ver)
+
+        print(
+            f"\n[CoreIOT OTA] Manual OTA triggered for {target_title} v{target_ver} "
+            f"(current_fw={cur_fw}, wifi_status={wifi_state})"
+        )
         threading.Thread(
             target=self._perform_ota_update,
-            args=(str(fw_title), str(fw_version), shared),
+            args=(target_title, target_ver, shared),
             daemon=True,
         ).start()
+        return {
+            "ok": True,
+            "message": f"Started OTA {target_title} v{target_ver}",
+            "current_fw": cur_fw,
+            "wifi_status": wifi_state,
+        }
 
     def _find_espota_script(self) -> Optional[str]:
         """Locate espota.py from PlatformIO or Arduino cache."""
@@ -764,17 +869,34 @@ class LocalHardwareGateway:
         """Download firmware from CoreIOT, verify checksum, and flash ESP32-S3 via ArduinoOTA."""
         self.ota_updating = True
         try:
-            print("[CoreIOT OTA] Step 1/4: Notifying CoreIOT: DOWNLOADING...")
+            cur_fw, wifi_state = self._get_device_fw_and_wifi_status()
+            print(
+                f"[CoreIOT OTA] Step 1/4: Notifying CoreIOT: DOWNLOADING... "
+                f"(current_fw={cur_fw}, wifi_status={wifi_state})"
+            )
             self.mqtt_client.publish(
                 TELEMETRY_TOPIC,
-                json.dumps({"current_fw_title": fw_title, "fw_state": "DOWNLOADING"}),
+                json.dumps({
+                    "current_fw_title": fw_title,
+                    "current_fw_version": cur_fw,
+                    "wifi_status": wifi_state,
+                    "fw_state": "DOWNLOADING",
+                }),
                 qos=1,
             )
             self.buffer_repo.insert_event(
                 category="OTA",
                 severity="INFO",
-                message=f"Downloading firmware {fw_title} v{fw_version}",
-                meta={"fw_title": fw_title, "fw_version": fw_version},
+                message=(
+                    f"Downloading firmware {fw_title} v{fw_version} "
+                    f"(current_fw={cur_fw}, wifi_status={wifi_state})"
+                ),
+                meta={
+                    "fw_title": fw_title,
+                    "fw_version": fw_version,
+                    "current_fw": cur_fw,
+                    "wifi_status": wifi_state,
+                },
             )
 
             q_title = urllib.parse.quote(fw_title)
@@ -820,11 +942,23 @@ class LocalHardwareGateway:
             self.buffer_repo.insert_event(
                 category="OTA",
                 severity="INFO",
-                message=f"Checksum verified ({checksum_algo}) for {fw_title} v{fw_version}",
-                meta={"fw_title": fw_title, "fw_version": fw_version, "bytes": downloaded_size},
+                message=(
+                    f"Checksum verified ({checksum_algo}) for {fw_title} v{fw_version} "
+                    f"(current_fw={cur_fw}, wifi_status={wifi_state})"
+                ),
+                meta={
+                    "fw_title": fw_title,
+                    "fw_version": fw_version,
+                    "current_fw": cur_fw,
+                    "wifi_status": wifi_state,
+                    "bytes": downloaded_size,
+                },
             )
 
-            print("[CoreIOT OTA] Step 3/4: Notifying CoreIOT: UPDATING. Flashing ESP32-S3...")
+            print(
+                f"[CoreIOT OTA] Step 3/4: Notifying CoreIOT: UPDATING. Flashing ESP32-S3... "
+                f"(current_fw={cur_fw}, wifi_status={wifi_state})"
+            )
             self.mqtt_client.publish(TELEMETRY_TOPIC, json.dumps({"fw_state": "UPDATING"}), qos=1)
 
             espota_tool = self._find_espota_script()
@@ -843,6 +977,7 @@ class LocalHardwareGateway:
             print("[CoreIOT OTA] Wireless ArduinoOTA flash succeeded!")
 
             time.sleep(3)
+            prev_fw = cur_fw
             self.current_fw_title = fw_title
             self.current_fw_version = fw_version
             with self.telemetry_lock:
@@ -850,7 +985,7 @@ class LocalHardwareGateway:
 
             print("\n=======================================================")
             print("[CoreIOT Web OTA] Step 4/4: Firmware update SUCCESS!")
-            print(f"Device updated to: {self.current_fw_title} {self.current_fw_version}")
+            print(f"Previous FW: {prev_fw} -> Updated to: {self.current_fw_title} {self.current_fw_version}")
             print("=======================================================\n")
             self.mqtt_client.publish(
                 TELEMETRY_TOPIC,
@@ -864,16 +999,28 @@ class LocalHardwareGateway:
             self.buffer_repo.insert_event(
                 category="OTA",
                 severity="INFO",
-                message=f"Firmware update SUCCESS: {fw_title} v{fw_version} on {target_ip}",
-                meta={"fw_title": fw_title, "fw_version": fw_version, "ip": target_ip},
+                message=f"Firmware update SUCCESS: {prev_fw} -> {fw_title} v{fw_version} on {target_ip}",
+                meta={
+                    "prev_fw": prev_fw,
+                    "fw_title": fw_title,
+                    "fw_version": fw_version,
+                    "ip": target_ip,
+                },
             )
 
         except Exception as e:
-            print(f"[CoreIOT OTA Failure] {e}")
+            cur_fw, wifi_state = self._get_device_fw_and_wifi_status()
+            err_msg = f"{e} | current_fw={cur_fw} | wifi_status={wifi_state}"
+            print(f"[CoreIOT OTA Failure] {err_msg}")
             try:
                 self.mqtt_client.publish(
                     TELEMETRY_TOPIC,
-                    json.dumps({"fw_state": "FAILED", "fw_error": str(e)}),
+                    json.dumps({
+                        "fw_state": "FAILED",
+                        "fw_error": str(e),
+                        "current_fw_version": cur_fw,
+                        "wifi_status": wifi_state,
+                    }),
                     qos=1,
                 )
             except Exception:
@@ -881,8 +1028,16 @@ class LocalHardwareGateway:
             self.buffer_repo.insert_event(
                 category="OTA",
                 severity="ERROR",
-                message=f"OTA failed for {fw_title} v{fw_version}: {e}",
-                meta={"fw_title": fw_title, "fw_version": fw_version},
+                message=(
+                    f"OTA failed for {fw_title} v{fw_version} "
+                    f"(current_fw={cur_fw}, wifi_status={wifi_state}): {e}"
+                ),
+                meta={
+                    "fw_title": fw_title,
+                    "fw_version": fw_version,
+                    "current_fw": cur_fw,
+                    "wifi_status": wifi_state,
+                },
             )
         finally:
             self.ota_updating = False
@@ -1007,6 +1162,7 @@ class LocalHardwareGateway:
         sp_val = float(payload.get("dew_spread", 0.0) or 0.0)
         fan_val = int(payload.get("fan_speed", 0) or 0)
         risk_val = float(payload.get("tinyml_risk", 0.0) or 0.0)
+        fw_val = str(payload.get("fw_version") or self.current_fw_version or "1.0.1")
         ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts))
 
         record = (
@@ -1014,6 +1170,7 @@ class LocalHardwareGateway:
             "MICROCLIMATE & CONDENSATION HAZARD EVENT LOG\n"
             "======================================================================\n"
             f"Timestamp  : {ts_str}\n"
+            f"Firmware   : {fw_val}\n"
             f"Temperature: {t_val:.2f} C\n"
             f"Humidity   : {h_val:.2f} %RH\n"
             f"Dew Point  : {dp_val:.2f} C\n"
@@ -1023,7 +1180,10 @@ class LocalHardwareGateway:
             "======================================================================\n"
         )
 
-        print(f"\n[Microclimate Hazard] T={t_val:.1f}C, H={h_val:.1f}%, Spread={sp_val:.1f}C, Fan={fan_val}%, Risk={risk_val:.3f}")
+        print(
+            f"\n[Microclimate Hazard] FW={fw_val}, T={t_val:.1f}C, H={h_val:.1f}%, "
+            f"Spread={sp_val:.1f}C, Fan={fan_val}%, Risk={risk_val:.3f}"
+        )
         try:
             log_dir = PROJECT_ROOT.parent / "03_CoreIOT_Config"
             log_dir.mkdir(parents=True, exist_ok=True)
@@ -1039,7 +1199,16 @@ class LocalHardwareGateway:
             m_ip = re.search(r'\[WiFi\]\s*Connected!\s*IP:\s*([\d\.]+)', line)
             if m_ip:
                 self.esp32_ip = m_ip.group(1).strip()
+                with self.telemetry_lock:
+                    self.latest_telemetry["ip"] = self.esp32_ip
+                    self.latest_telemetry["wifi_connected"] = True
+                    self.latest_telemetry["wifi_status"] = f"CONNECTED ({self.esp32_ip})"
                 print(f"[CoreIOT OTA] Discovered ESP32-S3 Wi-Fi IP Address: {self.esp32_ip}")
+        elif "[WiFi] Connect timeout" in line or "wifi_status" in line and "DISCONNECTED" in line:
+            with self.telemetry_lock:
+                self.latest_telemetry["wifi_connected"] = False
+                if not self.esp32_ip:
+                    self.latest_telemetry["wifi_status"] = "DISCONNECTED / NO_IP"
 
         payload = parse_uart_payload(line)
         if not payload:
@@ -1048,9 +1217,25 @@ class LocalHardwareGateway:
             return
 
         try:
-            if payload.get("ip") and payload.get("ip") != "none" and self.esp32_ip != payload.get("ip"):
-                self.esp32_ip = payload.get("ip")
-                print(f"[CoreIOT OTA] Discovered ESP32-S3 Wi-Fi IP Address from telemetry: {self.esp32_ip}")
+            if payload.get("ip") and str(payload.get("ip")).lower() not in ("none", "", "0.0.0.0"):
+                new_ip = str(payload.get("ip")).strip()
+                if self.esp32_ip != new_ip:
+                    self.esp32_ip = new_ip
+                    print(f"[CoreIOT OTA] Discovered ESP32-S3 Wi-Fi IP Address from telemetry: {self.esp32_ip}")
+                payload["wifi_status"] = f"CONNECTED ({new_ip})"
+            elif payload.get("wifi_connected") is False or payload.get("wifi_status") == "DISCONNECTED":
+                payload["wifi_status"] = "DISCONNECTED / NO_IP"
+            else:
+                _, cur_wifi = self._get_device_fw_and_wifi_status()
+                payload.setdefault("wifi_status", cur_wifi)
+
+            fw_ver = str(
+                payload.get("fw_version")
+                or payload.get("firmware")
+                or self.current_fw_version
+                or "1.0.1"
+            )
+            payload["fw_version"] = fw_ver
 
             t_val = float(payload.get("temperature", payload.get("temp", 27.0)) or 27.0)
             h_val = float(payload.get("humidity", payload.get("humi", 60.0)) or 60.0)
@@ -1077,24 +1262,24 @@ class LocalHardwareGateway:
             if sensor_alarm:
                 payload["alarm_status"] = "MICROCLIMATE HAZARD"
                 payload["alarm_notification"] = (
-                    f"[HAZARD] T={t_val:.1f}C, H={h_val:.1f}%, DewSpread={sp_val:.1f}C, Fan={payload.get('fan_speed', 0)}%"
+                    f"[HAZARD] FW={fw_ver}, T={t_val:.1f}C, H={h_val:.1f}%, DewSpread={sp_val:.1f}C, Fan={payload.get('fan_speed', 0)}%"
                 )
                 self.dispatch_hazard_log(payload, force=alarm_changed)
             elif h_val >= min(HUMIDITY_CLEAR_THRESHOLD, h_th - 5.0) or sp_val <= DEW_SPREAD_CLEAR_C:
                 payload["alarm_status"] = "ELEVATED HUMIDITY"
                 payload["alarm_notification"] = (
-                    f"[WATCH] Humidity={h_val:.1f}%, DewSpread={sp_val:.1f}C. Fan={payload.get('fan_speed', 0)}%"
+                    f"[WATCH] FW={fw_ver}, Humidity={h_val:.1f}%, DewSpread={sp_val:.1f}C. Fan={payload.get('fan_speed', 0)}%"
                 )
             else:
                 payload["alarm_status"] = "NORMAL (SAFE)"
-                payload["alarm_notification"] = "[SAFE] Microclimate within normal bounds."
+                payload["alarm_notification"] = f"[SAFE] FW={fw_ver} microclimate within normal bounds."
 
             if alarm_changed:
                 self.buffer_repo.insert_event(
                     category="ALARM",
                     severity="HAZARD" if sensor_alarm else "NORMAL",
                     message=payload.get("alarm_notification", "State changed"),
-                    meta={"temp": t_val, "humi": h_val, "dew_spread": sp_val, "fan_speed": payload.get("fan_speed", 0)},
+                    meta={"fw_version": fw_ver, "temp": t_val, "humi": h_val, "dew_spread": sp_val, "fan_speed": payload.get("fan_speed", 0)},
                 )
 
             anom_int = 1 if int(is_anom) == 1 else 0
@@ -1106,8 +1291,8 @@ class LocalHardwareGateway:
                     self.buffer_repo.insert_event(
                         category="ANOMALY",
                         severity="WARN" if anom_int == 1 else "INFO",
-                        message=f"Anomaly state changed: {prev_label} -> {anom_label} (score={anom_score:.2f})",
-                        meta={"is_anomaly": anom_int, "anomaly_score": anom_score, "temp": t_val, "humi": h_val},
+                        message=f"Anomaly state changed [FW {fw_ver}]: {prev_label} -> {anom_label} (score={anom_score:.2f})",
+                        meta={"fw_version": fw_ver, "is_anomaly": anom_int, "anomaly_score": anom_score, "temp": t_val, "humi": h_val},
                     )
 
             fan_spd = int(payload.get("fan_speed", 0) or 0)
@@ -1118,8 +1303,8 @@ class LocalHardwareGateway:
                     self.buffer_repo.insert_event(
                         category="FAN",
                         severity="INFO",
-                        message=f"Fan speed changed: {prev_fan}% -> {fan_spd}%",
-                        meta={"prev_fan_speed": prev_fan, "fan_speed": fan_spd, "source": "telemetry"},
+                        message=f"Fan speed changed [FW {fw_ver}]: {prev_fan}% -> {fan_spd}%",
+                        meta={"fw_version": fw_ver, "prev_fan_speed": prev_fan, "fan_speed": fan_spd, "source": "telemetry"},
                     )
 
             with self.telemetry_lock:
@@ -1130,7 +1315,7 @@ class LocalHardwareGateway:
             tinyml_risk = float(payload.get("tinyml_risk", 0.0) or 0.0)
             rx_tag = "BLE RX ESP32-S3" if self.transport == "ble" else "UART RX ESP32-S3"
             print(
-                f"[{rx_tag}] Temp: {t_val:.2f} C | Humi: {h_val:.2f}% | "
+                f"[{rx_tag}] FW: {fw_ver} | Temp: {t_val:.2f} C | Humi: {h_val:.2f}% | "
                 f"DewPt: {payload.get('dew_point')} C | Spread: {sp_val:.2f} C | "
                 f"Fan: {fan_spd}% | TinyML Risk: {tinyml_risk:.3f} | Anomaly: {is_anom}"
             )
@@ -1158,6 +1343,7 @@ class LocalHardwareGateway:
     # --- Main Gateway Loop ---
     def run(self):
         self.running = True
+        cur_fw, wifi_state = self._get_device_fw_and_wifi_status()
 
         print("=" * 65)
         print("STARTING LOCAL HARDWARE IOT GATEWAY (MICROCLIMATE)")
@@ -1165,6 +1351,8 @@ class LocalHardwareGateway:
             print(f" -> Transport Mode       : Wireless BLE (Target: {getattr(self.adapter, 'target_name', BLE_DEFAULT_DEVICE_NAME)})")
         else:
             print(f" -> Serial Configuration : {getattr(self.adapter, 'port_name', None) or 'Auto-detect'} @ {getattr(self.adapter, 'baudrate', DEFAULT_BAUDRATE)}")
+        print(f" -> Current FW / Wi-Fi   : {cur_fw} | {wifi_state}")
+        print(f" -> OTA Startup Delay    : {self.ota_startup_delay_sec:.0f}s")
         print(f" -> CoreIOT Cloud Broker : {self.broker}:{BROKER_PORT}")
         print(f" -> Web Local Monitor UI : http://localhost:{self.web_monitor.port}")
         print("=" * 65)
@@ -1173,6 +1361,7 @@ class LocalHardwareGateway:
             self.web_data_provider,
             self.web_command_consumer,
             events_provider=self.buffer_repo.fetch_events,
+            ota_trigger_provider=self.trigger_manual_ota,
         )
 
         threading.Thread(target=self.command_worker, daemon=True).start()
@@ -1212,6 +1401,8 @@ class LocalHardwareGateway:
                 time.sleep(1.0)
 
         self.running = False
+        if self._ota_delay_timer is not None:
+            self._ota_delay_timer.cancel()
         self.mqtt_client.loop_stop()
         self.web_monitor.stop()
         self.adapter.close()
@@ -1231,6 +1422,7 @@ def main():
     parser.add_argument("--token", default=ACCESS_TOKEN, help="Device Access Token")
     parser.add_argument("--device-name", default=DEFAULT_DEVICE_NAME, help="Device/Gateway name in CoreIOT")
     parser.add_argument("--esp32-ip", default=None, help="ESP32-S3 Wi-Fi IP address for OTA")
+    parser.add_argument("--ota-delay", type=float, default=DEFAULT_OTA_DELAY_SEC, help="Seconds to wait before running OTA after assignment (default: 60)")
     parser.add_argument("--device-api", action="store_true", help="Use Device API (v1/devices/me/telemetry)")
     parser.add_argument("--gateway-api", action="store_true", help="Send telemetry for child device using Gateway API")
     args = parser.parse_args()
@@ -1249,6 +1441,7 @@ def main():
         device_name=args.device_name,
         use_gateway_api=args.gateway_api and not args.device_api,
         esp32_ip=args.esp32_ip,
+        ota_delay_sec=args.ota_delay,
     )
     gw.run()
 

@@ -9,7 +9,9 @@
 #include <cmath>
 #include <cstring>
 
-// ==================== PIN & BUS CONFIGURATION ====================
+// ==================== FIRMWARE & PIN CONFIGURATION ====================
+constexpr const char* APP_FIRMWARE_VERSION = FIRMWARE_VERSION;
+
 // Keep I2C strictly for LCD (0x21) and DHT20 (0x38).
 // Fan PWM is isolated on D3 (GPIO6) to avoid I2C bus lockups.
 constexpr int I2C_SDA_PIN = 11;
@@ -28,15 +30,6 @@ constexpr int FAN_PWM_RES_BITS = 8;
 // ==================== TIMING & CONTROL CONSTANTS ====================
 constexpr uint32_t TELEMETRY_INTERVAL_MS = 2000;
 constexpr uint32_t MANUAL_OVERRIDE_DURATION_MS = 60000; // 60s override before returning to AUTO
-
-// Avoid colliding with build-flag macros (-DWIFI_SSID / -DWIFI_PASSWORD)
-#ifndef WIFI_SSID
-#define WIFI_SSID ""
-#endif
-
-#ifndef WIFI_PASSWORD
-#define WIFI_PASSWORD ""
-#endif
 
 constexpr const char* OTA_HOSTNAME = "yolouno-microclimate";
 
@@ -66,10 +59,33 @@ int currentFanSpeedPct = 0;
 bool manualFanOverride = false;
 uint32_t manualOverrideUntilMs = 0;
 
+bool wifiConnectedState = false;
+String wifiStatusStr = "DISCONNECTED / NO_IP";
+String wifiIpStr = "none";
+
 uint32_t lastTelemetryMs = 0;
 String serialLineBuffer;
 
 // ==================== HELPER FUNCTIONS ====================
+void refreshWifiStatus() {
+  if (WiFi.status() == WL_CONNECTED) {
+    IPAddress ip = WiFi.localIP();
+    wifiIpStr = ip.toString();
+    if (wifiIpStr != "0.0.0.0" && wifiIpStr.length() > 0) {
+      wifiConnectedState = true;
+      wifiStatusStr = "CONNECTED (" + wifiIpStr + ")";
+      return;
+    }
+    wifiConnectedState = true;
+    wifiStatusStr = "CONNECTED (NO_IP)";
+    return;
+  }
+
+  wifiConnectedState = false;
+  wifiIpStr = "none";
+  wifiStatusStr = "DISCONNECTED / NO_IP";
+}
+
 float computeDewPointC(float tempC, float humiPct) {
   if (isnan(tempC) || isnan(humiPct) || humiPct <= 1.0f) {
     return tempC;
@@ -264,6 +280,13 @@ void handleCommand(const String& rawCmd) {
   String lowerCmd = cmd;
   lowerCmd.toLowerCase();
 
+  if (lowerCmd.indexOf("ota") >= 0 || lowerCmd.indexOf("fw_update") >= 0) {
+    refreshWifiStatus();
+    Serial.printf("[OTA CHECK] FW=%s | wifi_status=%s | ip=%s\n",
+                  APP_FIRMWARE_VERSION, wifiStatusStr.c_str(), wifiIpStr.c_str());
+    return;
+  }
+
   if (lowerCmd == "auto" || lowerCmd == "mode:auto") {
     setAutoFanMode();
     updateAutoFanControl(currentTempC, currentDewSpreadC, currentTinyMlRisk);
@@ -317,14 +340,20 @@ void publishTelemetry() {
 
   updateAutoFanControl(currentTempC, currentDewSpreadC, currentTinyMlRisk);
   updateLcdDisplay();
+  refreshWifiStatus();
 
   const char* riskLabel = alertActive ? "HIGH" : ((currentTinyMlRisk >= 0.45f) ? "MEDIUM" : "LOW");
 
-  char jsonBuf[320];
+  char jsonBuf[420];
   snprintf(jsonBuf, sizeof(jsonBuf),
-           "{\"temp\":%.2f,\"humi\":%.2f,\"dew_point\":%.2f,\"dew_spread\":%.2f,"
+           "{\"fw_version\":\"%s\",\"wifi_connected\":%s,\"wifi_status\":\"%s\",\"ip\":\"%s\","
+           "\"temp\":%.2f,\"humi\":%.2f,\"dew_point\":%.2f,\"dew_spread\":%.2f,"
            "\"fan_speed\":%d,\"fan_mode\":\"%s\",\"tinyml_risk\":%.3f,"
            "\"risk_label\":\"%s\",\"alert\":%s}",
+           APP_FIRMWARE_VERSION,
+           wifiConnectedState ? "true" : "false",
+           wifiStatusStr.c_str(),
+           wifiIpStr.c_str(),
            currentTempC,
            currentHumiPct,
            currentDewPointC,
@@ -406,25 +435,29 @@ void initBle() {
 }
 
 void initWifiAndOta() {
+  refreshWifiStatus();
   if (strlen(WIFI_SSID) == 0) {
-    Serial.println("[WiFi] SSID empty, skipping WiFi/OTA");
+    Serial.printf("[WiFi] SSID empty -> status: %s (FW %s)\n", wifiStatusStr.c_str(), APP_FIRMWARE_VERSION);
     return;
   }
 
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
   uint32_t startMs = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - startMs) < 8000) {
     delay(250);
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("[WiFi] Connected, IP: %s\n", WiFi.localIP().toString().c_str());
+  refreshWifiStatus();
+  if (wifiConnectedState && wifiIpStr != "none") {
+    Serial.printf("[WiFi] Connected! IP: %s (status: %s, FW %s)\n",
+                  wifiIpStr.c_str(), wifiStatusStr.c_str(), APP_FIRMWARE_VERSION);
     ArduinoOTA.setHostname(OTA_HOSTNAME);
     ArduinoOTA.begin();
     Serial.println("[OTA] Ready");
   } else {
-    Serial.println("[WiFi] Connect timeout, continuing offline");
+    Serial.printf("[WiFi] Connect timeout, continuing offline | wifi_status=%s | FW=%s\n",
+                  wifiStatusStr.c_str(), APP_FIRMWARE_VERSION);
   }
 }
 
@@ -432,6 +465,7 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println("\n[BOOT] YoloUNO ESP32-S3 Microclimate Node starting...");
+  Serial.printf("[BOOT] Firmware Version: %s\n", APP_FIRMWARE_VERSION);
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_CLOCK_HZ);
   scanI2cBus();

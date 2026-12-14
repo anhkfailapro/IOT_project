@@ -27,6 +27,8 @@ DEFAULT_PASS = os.getenv("TB_REST_PASS", "").strip()
 DEFAULT_DEVICE_NAME = os.getenv("TB_DEVICE_NAME", "BTL_IOT")
 DEFAULT_TITLE = os.getenv("TB_OTA_TITLE", "yolo_firmware")
 DEFAULT_VERSION = os.getenv("TB_OTA_VERSION", "1.0.2")
+DEFAULT_CURRENT_FW = os.getenv("ESP32_CURRENT_FW", "v1.0.1")
+DEFAULT_WIFI_STATUS = os.getenv("ESP32_WIFI_STATUS", "DISCONNECTED / NO_IP")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_BIN_PATH = PROJECT_ROOT / "01_Firmware_EndNode" / "firmware_v1.0.2.bin"
@@ -154,18 +156,42 @@ def upload_firmware_binary(host: str, token: str, pkg_id: str, bin_file: Path) -
     return data
 
 
-def assign_firmware_to_device(host: str, token: str, device: dict, pkg_id: str) -> None:
-    """Assign OTA Package to the device entity."""
+def assign_firmware_to_device(
+    host: str,
+    token: str,
+    device: dict,
+    pkg_id: str,
+    current_fw: str,
+    wifi_status: str,
+) -> None:
+    """Assign OTA Package to the device entity and log current FW & Wi-Fi state."""
     headers = {"X-Authorization": f"Bearer {token}"}
     updated_device = dict(device)
     updated_device["firmwareId"] = {"entityType": "OTA_PACKAGE", "id": pkg_id}
     url = f"{host}/api/device"
-    logger.info("Assigning firmware package to device '%s'...", updated_device["name"])
+    logger.info(
+        "Assigning firmware package to device '%s' (current_fw=%s, wifi_status=%s)...",
+        updated_device["name"],
+        current_fw,
+        wifi_status,
+    )
     res = requests.post(url, headers=headers, json=updated_device, timeout=20)
     if res.status_code != 200:
-        logger.error("Failed to assign firmware to device (HTTP %d): %s", res.status_code, res.text)
+        logger.error(
+            "Failed to assign firmware to device '%s' (current_fw=%s, wifi_status=%s, HTTP %d): %s",
+            updated_device["name"],
+            current_fw,
+            wifi_status,
+            res.status_code,
+            res.text,
+        )
         sys.exit(1)
-    logger.info("Firmware package successfully assigned to device '%s'!", updated_device["name"])
+    logger.info(
+        "Firmware package assigned to device '%s' (current_fw=%s, wifi_status=%s)",
+        updated_device["name"],
+        current_fw,
+        wifi_status,
+    )
 
 
 def main() -> None:
@@ -176,6 +202,8 @@ def main() -> None:
     parser.add_argument("--device", default=DEFAULT_DEVICE_NAME, help="Target device name")
     parser.add_argument("--title", default=DEFAULT_TITLE, help="Firmware package title")
     parser.add_argument("--version", default=DEFAULT_VERSION, help="Firmware version")
+    parser.add_argument("--current-fw", default=DEFAULT_CURRENT_FW, help="Current firmware version on ESP32-S3")
+    parser.add_argument("--wifi-status", default=DEFAULT_WIFI_STATUS, help="Current Wi-Fi status of ESP32-S3")
     parser.add_argument("--file", default=str(DEFAULT_BIN_PATH), help="Path to firmware .bin file")
 
     args = parser.parse_args()
@@ -190,10 +218,12 @@ def main() -> None:
 
     print("=" * 65)
     print("   CoreIOT / ThingsBoard OTA Firmware Provisioner")
-    print(f" -> Host    : {args.host}")
-    print(f" -> Device  : {args.device}")
-    print(f" -> Firmware: {args.title} v{args.version}")
-    print(f" -> File    : {bin_path} ({bin_path.stat().st_size} bytes)")
+    print(f" -> Host       : {args.host}")
+    print(f" -> Device     : {args.device}")
+    print(f" -> Current FW : {args.current_fw}")
+    print(f" -> Wi-Fi State: {args.wifi_status}")
+    print(f" -> Target FW  : {args.title} v{args.version}")
+    print(f" -> File       : {bin_path} ({bin_path.stat().st_size} bytes)")
     print("=" * 65)
 
     jwt_token = authenticate(args.host, args.user, args.password)
@@ -203,10 +233,11 @@ def main() -> None:
     upload_firmware_binary(args.host, jwt_token, pkg_id, bin_path)
 
     latest_device = get_device_info(args.host, jwt_token, args.device)
-    assign_firmware_to_device(args.host, jwt_token, latest_device, pkg_id)
+    assign_firmware_to_device(args.host, jwt_token, latest_device, pkg_id, args.current_fw, args.wifi_status)
 
     print("\n" + "=" * 65)
     print("OTA Firmware Package Deployed Successfully!")
+    print(f"Current FW     : {args.current_fw} | Wi-Fi Status: {args.wifi_status}")
     print(f"OTA Updates UI : {args.host}/#/otaUpdates")
     print(f"Device Details : {args.host}/#/devices/{latest_device['id']['id']}")
     print("CoreIOT will push OTA shared attributes over MQTT to the target device.")

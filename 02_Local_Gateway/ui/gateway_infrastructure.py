@@ -156,6 +156,8 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             justify-content: space-between;
             margin-bottom: 14px;
             padding-bottom: 8px;
+            gap: 8px;
+            flex-wrap: wrap;
         }
 
         .card-top h2 {
@@ -297,6 +299,16 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             background-color: #047857;
         }
 
+        button.ota-btn {
+            background-color: #1d4ed8;
+            border-color: #1e40af;
+            color: #ffffff;
+        }
+
+        button.ota-btn:hover {
+            background-color: #1e40af;
+        }
+
         .ai-row {
             display: flex;
             flex-direction: column;
@@ -332,6 +344,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         .log-actions {
             display: flex;
             gap: 8px;
+            flex-wrap: wrap;
         }
 
         .log-stream {
@@ -469,10 +482,13 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         <div class="card log-card">
             <div class="card-top">
                 <h2>Station Telemetry &amp; Command Log</h2>
-                <button onclick="wipeLog()">Clear</button>
+                <div class="log-actions">
+                    <button id="btn-ota-trigger" class="ota-btn" onclick="triggerManualOta()">Load / Run OTA</button>
+                    <button onclick="wipeLog()">Clear</button>
+                </div>
             </div>
             <ul id="log-list" class="log-stream">
-                <li>[Ready] Local microclimate station listening on /api/telemetry and /api/control.</li>
+                <li>[Ready] Local microclimate station listening on /api/telemetry, /api/control, and /api/ota/trigger.</li>
             </ul>
         </div>
 
@@ -581,6 +597,29 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             }
         }
 
+        async function triggerManualOta() {
+            const btn = document.getElementById("btn-ota-trigger");
+            if (btn) btn.disabled = true;
+            try {
+                const res = await fetch("/api/ota/trigger", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({})
+                });
+                const out = await res.json();
+                if (res.ok && out.ok !== false) {
+                    pushLog("OTA triggered: " + (out.message || "started") + " | FW=" + (out.current_fw || "1.0.1") + " | Wi-Fi=" + (out.wifi_status || "UNKNOWN"));
+                } else {
+                    pushLog("OTA trigger notice: " + (out.message || out.error || "unavailable"));
+                }
+                refreshEvents(true);
+            } catch (e) {
+                pushLog("OTA trigger failed: " + e);
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        }
+
         async function refreshEvents(forceRender = false) {
             const el = document.getElementById("event-list");
             if (!el) return;
@@ -659,6 +698,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                 const riskPct = riskRaw <= 1.0 ? riskRaw * 100.0 : riskRaw;
                 const anom = Number(d.is_anomaly ?? 0);
                 const score = Number(d.anomaly_score ?? 0.0);
+                const fwVer = d.fw_version || "1.0.1";
 
                 const manualHold = Date.now() < autoHoldUntil;
                 const isAuto = manualHold || (fan === -1) || (d.fan_mode === "AUTO");
@@ -669,7 +709,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                 document.getElementById("v-dew").textContent = Number.isFinite(td) ? td.toFixed(1) : "--.-";
                 document.getElementById("v-spread").textContent = Number.isFinite(sp) ? sp.toFixed(1) : "--.-";
                 document.getElementById("v-fan").textContent = isAuto ? "AUTO" : (Number.isFinite(fan) ? Math.round(fan) : 0);
-                document.getElementById("v-fw").textContent = "FW v" + (d.fw_version || "1.0.1");
+                document.getElementById("v-fw").textContent = "FW v" + fwVer;
 
                 const slider = document.getElementById("fan-range");
                 if (document.activeElement !== slider && fan >= 0) {
@@ -719,6 +759,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                 if (seen > 0 && seen !== prevStamp) {
                     prevStamp = seen;
                     pushLog(
+                        "FW=" + fwVer + " | " +
                         "T=" + (Number.isFinite(t) ? t.toFixed(1) : "?") + "C | " +
                         "H=" + (Number.isFinite(h) ? h.toFixed(1) : "?") + "% | " +
                         "Td=" + (Number.isFinite(td) ? td.toFixed(1) : "?") + "C | " +
@@ -912,6 +953,7 @@ def create_web_handler(
     data_provider: Callable[[], Dict[str, Any]],
     command_consumer: Callable[[Dict[str, Any]], None],
     events_provider: Optional[Callable[[int], List[Dict[str, Any]]]] = None,
+    ota_trigger_provider: Optional[Callable[[Optional[str], Optional[str]], Dict[str, Any]]] = None,
 ):
     """Factory creating an HTTP request handler for Local Monitor UI and REST API."""
 
@@ -953,9 +995,12 @@ def create_web_handler(
                 self.end_headers()
 
         def do_POST(self):
-            if self.path == "/api/control":
-                content_len = int(self.headers.get("Content-Length", 0))
-                body = self.rfile.read(content_len)
+            parsed = urllib.parse.urlparse(self.path)
+            path_only = parsed.path
+            content_len = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_len) if content_len > 0 else b""
+
+            if path_only == "/api/control":
                 try:
                     cmd = json.loads(body.decode("utf-8"))
                     command_consumer(cmd)
@@ -969,6 +1014,30 @@ def create_web_handler(
                     self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": str(err)}).encode("utf-8"))
+            elif path_only == "/api/ota/trigger":
+                if not ota_trigger_provider:
+                    self.send_response(501)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"ok": False, "error": "OTA trigger not configured"}).encode("utf-8"))
+                    return
+                fw_title = None
+                fw_version = None
+                if body:
+                    try:
+                        payload_obj = json.loads(body.decode("utf-8"))
+                        if isinstance(payload_obj, dict):
+                            fw_title = payload_obj.get("fw_title") or payload_obj.get("title")
+                            fw_version = payload_obj.get("fw_version") or payload_obj.get("version")
+                    except Exception:
+                        pass
+                result = ota_trigger_provider(fw_title, fw_version)
+                status_code = 200 if result.get("ok") else 409
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(json.dumps(result).encode("utf-8"))
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -990,8 +1059,14 @@ class EmbeddedWebMonitor:
         data_provider: Callable[[], Dict[str, Any]],
         command_consumer: Callable[[Dict[str, Any]], None],
         events_provider: Optional[Callable[[int], List[Dict[str, Any]]]] = None,
+        ota_trigger_provider: Optional[Callable[[Optional[str], Optional[str]], Dict[str, Any]]] = None,
     ):
-        handler_cls = create_web_handler(data_provider, command_consumer, events_provider=events_provider)
+        handler_cls = create_web_handler(
+            data_provider,
+            command_consumer,
+            events_provider=events_provider,
+            ota_trigger_provider=ota_trigger_provider,
+        )
         socketserver.TCPServer.allow_reuse_address = True
         try:
             self.server = socketserver.TCPServer((self.host, self.port), handler_cls)
