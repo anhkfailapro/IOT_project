@@ -1,5 +1,5 @@
 # ======================================================================
-# Merged .gitignore (main + feat/microclimate-scada), 2026-12-07
+# .gitignore (final layout: firmware/ gateway/ coreiot/ docs/ tests/)
 # ======================================================================
 
 # --- From feat/microclimate-scada -------------------------------------
@@ -18,8 +18,8 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
-lib64/
+/lib/
+/lib64/
 parts/
 sdist/
 var/
@@ -32,9 +32,12 @@ wheels/
 .vscode/
 .idea/
 
-# SQLite temporary files
+# SQLite buffer and runtime data
+*.db
 *.db-shm
 *.db-wal
+gateway/data/
+gateway/logs/
 
 # PlatformIO
 .pio/
@@ -75,5 +78,5 @@ desktop.ini
 !**/backup/**/*.md
 .claude/settings.local.json
 
-# Local test scripts (may hold access tokens)
-scripts/
+# Local test scripts at the repo root (may hold access tokens)
+/scripts/

@@ -1,0 +1,288 @@
+{
+  "ruleChain": {
+    "name": "Rack Microclimate - Alerts & Fan (T12/T13)",
+    "type": "CORE",
+    "firstRuleNodeId": null,
+    "root": false,
+    "debugMode": false,
+    "configuration": null,
+    "additionalInfo": {
+      "description": "Kiểm tra quá nhiệt, độ ẩm cao, sát điểm sương (nguy cơ ngưng tụ) và bất thường AI cho tủ rack; tạo/đóng alarm phục vụ T12 và T13."
+    }
+  },
+  "metadata": {
+    "version": 1,
+    "firstNodeIndex": 0,
+    "nodes": [
+      {
+        "type": "org.thingsboard.rule.engine.filter.TbJsFilterNode",
+        "name": "Lọc bản tin Telemetry hợp lệ",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 0,
+        "configuration": {
+          "scriptLang": "JS",
+          "jsScript": "return msgType === \"POST_TELEMETRY_REQUEST\" && msg != null;"
+        },
+        "additionalInfo": {
+          "layoutX": 220,
+          "layoutY": 320
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.metadata.TbGetAttributesNode",
+        "name": "Đọc ngưỡng cấu hình tủ rack",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 1,
+        "configuration": {
+          "clientAttributeNames": [],
+          "sharedAttributeNames": [
+            "temp_high_threshold",
+            "hum_high_threshold",
+            "dew_spread_min",
+            "tinyml_risk_threshold"
+          ],
+          "serverAttributeNames": [],
+          "latestTsKeyNames": [],
+          "tellFailureIfAbsent": false,
+          "getLatestValueWithTs": false,
+          "fetchTo": "METADATA"
+        },
+        "additionalInfo": {
+          "layoutX": 480,
+          "layoutY": 320
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.filter.TbJsFilterNode",
+        "name": "Kiểm tra quá nhiệt / độ ẩm cao",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 0,
+        "configuration": {
+          "scriptLang": "JS",
+          "jsScript": "var tHigh = Number(metadata.temp_high_threshold || 33.0);\nvar hHigh = Number(metadata.hum_high_threshold || 85.0);\nvar tVal = Number(msg.temperature != null ? msg.temperature : msg.temp);\nvar hVal = Number(msg.humidity != null ? msg.humidity : msg.hum);\nreturn (isFinite(tVal) && tVal >= tHigh) || (isFinite(hVal) && hVal >= hHigh);"
+        },
+        "additionalInfo": {
+          "layoutX": 780,
+          "layoutY": 160
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.action.TbCreateAlarmNode",
+        "name": "Tạo RACK_OVERHEAT_HUMIDITY",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 0,
+        "configuration": {
+          "alarmType": "RACK_OVERHEAT_HUMIDITY",
+          "severity": "MAJOR",
+          "scriptLang": "JS",
+          "alarmDetailsBuildJs": "var tVal = Number(msg.temperature != null ? msg.temperature : msg.temp);\nvar hVal = Number(msg.humidity != null ? msg.humidity : msg.hum);\nvar fanVal = msg.fan_duty != null ? msg.fan_duty : msg.fan;\nreturn {\n  temperature: tVal,\n  humidity: hVal,\n  fan_duty: fanVal,\n  reason: \"Temperature or humidity exceeded safe rack threshold\"\n};",
+          "propagate": false,
+          "propagateToOwner": false,
+          "propagateToTenant": false,
+          "useMessageAlarmData": false,
+          "overwriteAlarmDetails": false,
+          "dynamicSeverity": false,
+          "relationTypes": []
+        },
+        "additionalInfo": {
+          "layoutX": 1090,
+          "layoutY": 120
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.action.TbClearAlarmNode",
+        "name": "Đóng RACK_OVERHEAT_HUMIDITY",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 0,
+        "configuration": {
+          "alarmType": "RACK_OVERHEAT_HUMIDITY",
+          "scriptLang": "JS",
+          "alarmDetailsBuildJs": "return { status: \"CLEARED\", note: \"Temperature and humidity back within safe range\" };"
+        },
+        "additionalInfo": {
+          "layoutX": 1090,
+          "layoutY": 200
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.filter.TbJsFilterNode",
+        "name": "Kiểm tra sát điểm sương (Spread thấp)",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 0,
+        "configuration": {
+          "scriptLang": "JS",
+          "jsScript": "var minSpread = Number(metadata.dew_spread_min || 2.5);\nvar spreadVal = Number(msg.dew_spread != null ? msg.dew_spread : msg.spread);\nif (!isFinite(spreadVal)) {\n  var tVal = Number(msg.temperature != null ? msg.temperature : msg.temp);\n  var tdVal = Number(msg.dew_point != null ? msg.dew_point : msg.td);\n  if (isFinite(tVal) && isFinite(tdVal)) {\n    spreadVal = tVal - tdVal;\n  }\n}\nreturn isFinite(spreadVal) && spreadVal <= minSpread;"
+        },
+        "additionalInfo": {
+          "layoutX": 780,
+          "layoutY": 340
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.action.TbCreateAlarmNode",
+        "name": "Tạo RACK_CONDENSATION_RISK",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 0,
+        "configuration": {
+          "alarmType": "RACK_CONDENSATION_RISK",
+          "severity": "CRITICAL",
+          "scriptLang": "JS",
+          "alarmDetailsBuildJs": "var tVal = Number(msg.temperature != null ? msg.temperature : msg.temp);\nvar tdVal = Number(msg.dew_point != null ? msg.dew_point : msg.td);\nvar spreadVal = Number(msg.dew_spread != null ? msg.dew_spread : msg.spread);\nreturn {\n  temperature: tVal,\n  dew_point: tdVal,\n  dew_spread: spreadVal,\n  reason: \"Dew-point spread too narrow - condensation hazard\"\n};",
+          "propagate": false,
+          "propagateToOwner": false,
+          "propagateToTenant": false,
+          "useMessageAlarmData": false,
+          "overwriteAlarmDetails": false,
+          "dynamicSeverity": false,
+          "relationTypes": []
+        },
+        "additionalInfo": {
+          "layoutX": 1090,
+          "layoutY": 300
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.action.TbClearAlarmNode",
+        "name": "Đóng RACK_CONDENSATION_RISK",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 0,
+        "configuration": {
+          "alarmType": "RACK_CONDENSATION_RISK",
+          "scriptLang": "JS",
+          "alarmDetailsBuildJs": "return { status: \"CLEARED\", note: \"Dew-point spread recovered\" };"
+        },
+        "additionalInfo": {
+          "layoutX": 1090,
+          "layoutY": 380
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.filter.TbJsFilterNode",
+        "name": "Kiểm tra bất thường AI / TinyML",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 0,
+        "configuration": {
+          "scriptLang": "JS",
+          "jsScript": "var riskThresh = Number(metadata.tinyml_risk_threshold || 50.0);\nvar riskVal = Number(msg.tinyml_risk != null ? msg.tinyml_risk : msg.risk);\nvar isoStr = String(msg.iso_state || msg.anomaly_state || \"\").toUpperCase();\nreturn isoStr === \"ANOMALY\" || (isFinite(riskVal) && riskVal >= riskThresh);"
+        },
+        "additionalInfo": {
+          "layoutX": 780,
+          "layoutY": 520
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.action.TbCreateAlarmNode",
+        "name": "Tạo RACK_AI_ANOMALY",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 0,
+        "configuration": {
+          "alarmType": "RACK_AI_ANOMALY",
+          "severity": "MAJOR",
+          "scriptLang": "JS",
+          "alarmDetailsBuildJs": "return {\n  tinyml_risk: msg.tinyml_risk,\n  iso_state: msg.iso_state,\n  iso_score: msg.iso_score,\n  reason: \"Edge TinyML or Gateway Isolation Forest flagged anomaly\"\n};",
+          "propagate": false,
+          "propagateToOwner": false,
+          "propagateToTenant": false,
+          "useMessageAlarmData": false,
+          "overwriteAlarmDetails": false,
+          "dynamicSeverity": false,
+          "relationTypes": []
+        },
+        "additionalInfo": {
+          "layoutX": 1090,
+          "layoutY": 480
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.action.TbClearAlarmNode",
+        "name": "Đóng RACK_AI_ANOMALY",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 0,
+        "configuration": {
+          "alarmType": "RACK_AI_ANOMALY",
+          "scriptLang": "JS",
+          "alarmDetailsBuildJs": "return { status: \"CLEARED\", note: \"AI anomaly state back to NORMAL\" };"
+        },
+        "additionalInfo": {
+          "layoutX": 1090,
+          "layoutY": 560
+        }
+      }
+    ],
+    "connections": [
+      {
+        "fromIndex": 0,
+        "toIndex": 1,
+        "type": "True"
+      },
+      {
+        "fromIndex": 1,
+        "toIndex": 2,
+        "type": "Success"
+      },
+      {
+        "fromIndex": 1,
+        "toIndex": 5,
+        "type": "Success"
+      },
+      {
+        "fromIndex": 1,
+        "toIndex": 8,
+        "type": "Success"
+      },
+      {
+        "fromIndex": 2,
+        "toIndex": 3,
+        "type": "True"
+      },
+      {
+        "fromIndex": 2,
+        "toIndex": 4,
+        "type": "False"
+      },
+      {
+        "fromIndex": 5,
+        "toIndex": 6,
+        "type": "True"
+      },
+      {
+        "fromIndex": 5,
+        "toIndex": 7,
+        "type": "False"
+      },
+      {
+        "fromIndex": 8,
+        "toIndex": 9,
+        "type": "True"
+      },
+      {
+        "fromIndex": 8,
+        "toIndex": 10,
+        "type": "False"
+      }
+    ],
+    "ruleChainConnections": null
+  }
+}

@@ -1,0 +1,88 @@
+{
+  "ruleChain": {
+    "name": "Fire Alarm Rule Chain",
+    "type": "CORE",
+    "firstRuleNodeId": "rule-node-1-telemetry-filter",
+    "root": true,
+    "debugMode": false,
+    "configuration": {}
+  },
+  "metadata": {
+    "firstNodeIndex": 0,
+    "nodes": [
+      {
+        "id": "rule-node-1-telemetry-filter",
+        "type": "org.thingsboard.rule.engine.filter.TbJsFilterNode",
+        "name": "Filter Telemetry",
+        "debugMode": false,
+        "configuration": {
+          "jsScript": "return typeof msg.temperature !== 'undefined' || typeof msg.smoke !== 'undefined' || typeof msg.tinyml_fire !== 'undefined' || typeof msg.tinyml_risk !== 'undefined';"
+        }
+      },
+      {
+        "id": "rule-node-2-fire-evaluator",
+        "type": "org.thingsboard.rule.engine.filter.TbJsSwitchNode",
+        "name": "Evaluate Fire Risk",
+        "debugMode": false,
+        "configuration": {
+          "jsScript": "var smokeVal = typeof msg.smoke !== 'undefined' ? msg.smoke : 0;\nvar isTinyML = msg.tinyml_fire === true || msg.tinyml_fire === 1 || msg.tinyml_fire === '1' || msg.tinyml_fire === 'true' || (typeof msg.tinyml_risk !== 'undefined' && msg.tinyml_risk >= 70.0);\nif (msg.temperature >= 34.0 || smokeVal >= 1800 || isTinyML) {\n    return ['True'];\n}\nreturn ['False'];"
+        }
+      },
+      {
+        "id": "rule-node-3-create-alarm",
+        "type": "org.thingsboard.rule.engine.action.TbCreateAlarmNode",
+        "name": "Create Fire Alarm",
+        "debugMode": false,
+        "configuration": {
+          "alarmType": "FIRE_ALARM",
+          "alarmDetailsBuildJs": "var sVal = typeof msg.smoke !== 'undefined' ? msg.smoke : 0;\nvar tFire = typeof msg.tinyml_fire !== 'undefined' ? msg.tinyml_fire : (typeof msg.tinyml_risk !== 'undefined' && msg.tinyml_risk >= 70 ? 1 : 0);\nvar details = { temperature: msg.temperature, smoke: sVal, tinyml_fire: tFire, location: metadata.deviceLocation || 'Zone 1', tier_1_hardware: 'Buzzer ON, LED ON, Servo 180, LCD Red Alert', tier_2_gateway: 'SCADA 5050 Alert Banner, SQLite WAL Logged', tier_3_cloud: 'ThingsBoard Cloud CRITICAL Alarm', tier_4_customer: 'Broadcasted to Customer A, B, C', customer_emails: 'customera@gmail.com, customerb@gmail.com, customerc@gmail.com' };\nreturn details;",
+          "severity": "CRITICAL",
+          "propagate": true,
+          "useMessageAlarmData": false,
+          "overwriteAlarmDetails": true
+        }
+      },
+      {
+        "id": "rule-node-4-clear-alarm",
+        "type": "org.thingsboard.rule.engine.action.TbClearAlarmNode",
+        "name": "Clear Fire Alarm",
+        "debugMode": false,
+        "configuration": {
+          "alarmType": "FIRE_ALARM",
+          "alarmDetailsBuildJs": "var details = { clearedAt: new Date().toISOString(), status: 'NORMAL' };\nreturn details;"
+        }
+      },
+      {
+        "id": "rule-node-5-save-timeseries",
+        "type": "org.thingsboard.rule.engine.telemetry.TbMsgTimeseriesNode",
+        "name": "Save Telemetry",
+        "debugMode": false,
+        "configuration": {
+          "defaultTTL": 0
+        }
+      }
+    ],
+    "connections": [
+      {
+        "fromIndex": 0,
+        "toIndex": 1,
+        "type": "True"
+      },
+      {
+        "fromIndex": 0,
+        "toIndex": 4,
+        "type": "True"
+      },
+      {
+        "fromIndex": 1,
+        "toIndex": 2,
+        "type": "True"
+      },
+      {
+        "fromIndex": 1,
+        "toIndex": 3,
+        "type": "False"
+      }
+    ]
+  }
+}
