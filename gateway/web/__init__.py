@@ -1,0 +1,1 @@
+"""Local SCADA web monitor."""
