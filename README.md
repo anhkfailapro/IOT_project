@@ -236,5 +236,5 @@ Note: some tests in `tests/` still check data fields from an earlier version and
 
 | No. | Name | Student ID | Email 
 |---|---|---|---|
-| 1 | Do Khanh Trinh | 2313635 | dokat0903000@gamil.com |
+| 1 | Do Khanh Trinh | 2313635 | dokat0903000@gmail.com / trinh.do2005@hcmut.edu.vn|
 | 2 | Chu Quang Truong | 2313698 | chuquangtruong06102005@gmail.com / truong.chuquang61005@hcmut.edu.vn |
